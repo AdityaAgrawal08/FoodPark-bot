@@ -1,0 +1,14 @@
+{
+  "name": "foodpark-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.12"
+  },
+  "scripts": {
+    "menu": "node bot.js --list",
+    "dry": "node bot.js --dry-run",
+    "order": "node bot.js --yes"
+  }
+}
