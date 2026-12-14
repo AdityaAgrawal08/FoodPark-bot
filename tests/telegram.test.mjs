@@ -311,6 +311,7 @@ async function main() {
 
   await waitFor(() => foodpark.inserted.length === 1, "first insert");
   pushUpdate("/order Item 4 1");
+  await waitForText("Added: Item 4 x1");
 
   await waitForText("Paid order ORD1");
   const first = foodpark.inserted[0];

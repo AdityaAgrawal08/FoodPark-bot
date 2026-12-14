@@ -105,7 +105,7 @@ journalctl --user -u foodpark-telegram -f
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Bot token; keep private |
 | `TELEGRAM_CHAT_ID` | Numeric private chat ID; fail closed if missing |
-| `TELEGRAM_ALLOWED_USER_IDS` | Comma-separated numeric user IDs; fail closed if empty |
+| `TELEGRAM_ALLOWED_USER_IDS` | Numeric user IDs; must include `TELEGRAM_CHAT_ID` (the private chat owner). Fail closed if empty. |
 | `INTERVAL` | Retry interval in seconds (default `10`) |
 | `MAX_ITEMS` | Max pending lines in a job (default `8`) |
 | `MAX_QTY` | Max quantity per line (default `10`) |
