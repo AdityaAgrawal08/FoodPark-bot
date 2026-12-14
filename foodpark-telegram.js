@@ -35,7 +35,7 @@ import {
   resolveContext,
   ensureSession,
   getMenu,
-  searchMenu,
+  rankMenuMatches,
   getBalance,
   readOrderState,
   writeOrderState,
@@ -335,8 +335,25 @@ function validateJob(job) {
     if (!Number.isInteger(item.qty) || item.qty < 1 || item.qty > 1000) {
       throw new FatalError("state/job.json has an invalid quantity.");
     }
-    if (!["pending", "in_flight", "ordered"].includes(item.status)) {
+    if (!["pending", "in_flight", "ordered", "needs_choice"].includes(item.status)) {
       throw new FatalError("state/job.json has an invalid item status.");
+    }
+    if (item.status === "needs_choice" && !Array.isArray(item.choices)) {
+      item.choices = [];
+    }
+    if (
+      item.selectedName !== undefined &&
+      item.selectedName !== null &&
+      (typeof item.selectedName !== "string" || !item.selectedName.trim())
+    ) {
+      throw new FatalError("state/job.json has an invalid selected item name.");
+    }
+    if (
+      item.selectedProductId !== undefined &&
+      item.selectedProductId !== null &&
+      typeof item.selectedProductId !== "string"
+    ) {
+      throw new FatalError("state/job.json has an invalid selected product ID.");
     }
   }
   if (!Number.isFinite(Date.parse(job.deadline))) {
@@ -365,7 +382,10 @@ function saveJob(job) {
 
 function activePendingItems(job) {
   return job.items.filter(
-    (item) => item.status === "pending" || item.status === "in_flight"
+    (item) =>
+      item.status === "pending" ||
+      item.status === "in_flight" ||
+      item.status === "needs_choice"
   );
 }
 
@@ -373,13 +393,55 @@ function pendingItems(job) {
   return job.items.filter((item) => item.status === "pending");
 }
 
+function needsChoiceItems(job) {
+  return job.items.filter((item) => item.status === "needs_choice");
+}
+
+function displayItemName(item) {
+  if (
+    item.selectedName &&
+    normalizeItemName(item.selectedName) !== item.key
+  ) {
+    return `${item.query} → ${item.selectedName}`;
+  }
+  return item.query;
+}
+
 function formatItemList(items) {
-  return items.map((item) => `${item.query} x${item.qty}`).join(", ");
+  return items.map((item) => `${displayItemName(item)} x${item.qty}`).join(", ");
+}
+
+function formatWaitingLines(items) {
+  return items
+    .map(
+      (item) =>
+        `- [line ${item.lineId}] ${displayItemName(item)} x${item.qty}`
+    )
+    .join("\n");
+}
+
+function formatChoiceOption(choice, index) {
+  return (
+    `${index + 1}. ${cleanMenuName(choice.name)} — ${money(Number(choice.price) || 0)} ` +
+    `(${formatStock(choice.stock)})`
+  );
+}
+
+function formatStock(stock) {
+  if (!Number.isFinite(stock)) return "availability unknown";
+  if (stock <= 0) return "out of stock";
+  if (stock < 999) return `${stock} left`;
+  return "available";
 }
 
 function formatPending(job) {
   const pending = pendingItems(job);
   return pending.length ? formatItemList(pending) : "none";
+}
+
+function formatActivePending(job) {
+  const active = activePendingItems(job);
+  return active.length ? formatItemList(active) : "none";
 }
 
 function newJob(lines) {
@@ -750,13 +812,37 @@ async function recordNotice(jobId, key, text, extra = {}) {
 // Availability and ordering
 // ---------------------------------------------------------------------------
 
+function productIdentity(item) {
+  return `${item.sku}_${item.pid}_${item.tb}`;
+}
+
 function resolveLine(menu, line) {
-  const matches = searchMenu(menu, line.query);
+  let matches;
+  if (line.selectedName) {
+    const selectedName = normalizeItemName(line.selectedName);
+    const byId = line.selectedProductId
+      ? menu.filter(
+          (item) => productIdentity(item) === line.selectedProductId
+        )
+      : [];
+    matches = byId.length
+      ? byId
+      : menu.filter((item) => normalizeItemName(item.name) === selectedName);
+  } else {
+    matches = rankMenuMatches(menu, line.query);
+  }
+
   if (matches.length === 0) {
     return { line, result: "not_found", item: null };
   }
   if (matches.length > 1) {
-    return { line, result: "ambiguous", item: null, matchCount: matches.length };
+    return {
+      line,
+      result: "ambiguous",
+      item: null,
+      matchCount: matches.length,
+      matches: matches.slice(0, 10),
+    };
   }
 
   const item = matches[0];
@@ -803,11 +889,67 @@ async function saveChecks(jobId, checks) {
   });
 }
 
+async function markNeedsChoice(jobId, rows) {
+  return withJobLock(async () => {
+    const job = jobCache;
+    if (!job || job.jobId !== jobId || job.status !== "running") return [];
+
+    const changed = [];
+    for (const row of rows) {
+      const item = job.items.find((entry) => entry.lineId === row.line.lineId);
+      if (!item || item.status !== "pending") continue;
+      const choices = (row.matches ?? []).slice(0, 10).map((match) => ({
+        name: match.name,
+        price: match.price,
+        stock: match.stock,
+        productId: productIdentity(match),
+      }));
+      if (!choices.length) continue;
+
+      const totalMatches = row.matchCount ?? choices.length;
+      item.status = "needs_choice";
+      item.choices = choices;
+      item.lastCheck = {
+        at: new Date().toISOString(),
+        result: "ambiguous",
+        checkedQty: item.qty,
+        matchedName: null,
+        price: null,
+        stock: null,
+        matchCount: totalMatches,
+      };
+      changed.push({ item, totalMatches });
+    }
+
+    if (!changed.length) return [];
+
+    const waitingCount = needsChoiceItems(job).length;
+    const messages = changed.map(({ item, totalMatches }) => {
+      const lines = [
+        `"${item.query}" matches ${totalMatches} item(s)` +
+          `${totalMatches > item.choices.length ? ` (showing ${item.choices.length})` : ""}:`,
+      ];
+      item.choices.forEach((choice, index) => {
+        lines.push(formatChoiceOption(choice, index));
+      });
+      lines.push(
+        waitingCount > 1
+          ? `Reply /choose ${item.lineId} <number> for this item.`
+          : "Reply /choose <number> to select one."
+      );
+      return lines.join("\n");
+    });
+
+    saveJob(job);
+    return messages;
+  });
+}
+
 function groupAvailable(resolved, checks) {
   const groups = new Map();
   for (const row of resolved) {
     if (row.result !== "available" || !row.item) continue;
-    const key = `${row.item.sku}_${row.item.pid}_${row.item.tb}`;
+    const key = productIdentity(row.item);
     if (!groups.has(key)) groups.set(key, { item: row.item, rows: [] });
     groups.get(key).rows.push(row);
   }
@@ -954,7 +1096,8 @@ async function markPaid(jobId, orderNumber, candidates, total, ctx, session) {
     job.notifiedNotices = [];
     job.lastRoundAt = paidAt;
 
-    const remaining = pendingItems(job).length;
+    const remaining = activePendingItems(job).length;
+    const waiting = needsChoiceItems(job);
     if (remaining === 0) {
       job.status = "completed";
       releaseLock();
@@ -965,6 +1108,8 @@ async function markPaid(jobId, orderNumber, candidates, total, ctx, session) {
       updated: true,
       remaining,
       pending: formatPending(job),
+      waiting: waiting.length,
+      waitingItems: formatItemList(waiting),
       items,
       completed: remaining === 0,
     };
@@ -1052,7 +1197,9 @@ async function engineIteration() {
       releaseLock();
       saveJob(job);
       return {
-        messages: [`Job cancelled. Pending items were not ordered: ${formatPending(job)}.`],
+        messages: [
+          `Job cancelled. Pending items were not ordered: ${formatActivePending(job)}.`,
+        ],
       };
     }
 
@@ -1092,6 +1239,12 @@ async function engineIteration() {
 
     const pending = pendingItems(job);
     if (pending.length === 0) {
+      if (needsChoiceItems(job).length > 0) {
+        return {
+          waitOnly: true,
+          waitMs: Math.max(0, Date.parse(job.deadline) - Date.now()),
+        };
+      }
       job.status = "completed";
       job.phase = "checking";
       releaseLock();
@@ -1107,12 +1260,15 @@ async function engineIteration() {
         query: item.query,
         key: item.key,
         qty: item.qty,
+        selectedName: item.selectedName ?? null,
+        selectedProductId: item.selectedProductId ?? null,
       })),
       deadline: job.deadline,
     };
   });
 
   if (snap.idle) return { idle: true, waitMs: null };
+  if (snap.waitOnly) return { waitMs: snap.waitMs };
   if (snap.messages) return { messages: snap.messages, waitMs: 0 };
 
   const jobId = snap.jobId;
@@ -1188,6 +1344,12 @@ async function engineIteration() {
   const checks = buildChecks(resolved, checkedAt);
   const candidates = groupAvailable(resolved, checks);
   await saveChecks(jobId, checks);
+
+  const ambiguous = resolved.filter((row) => row.result === "ambiguous");
+  if (ambiguous.length) {
+    const choiceMessages = await markNeedsChoice(jobId, ambiguous);
+    for (const message of choiceMessages) await sendOwnerMessage(message);
+  }
 
   if (candidates.length === 0) {
     return { waitMs: waitFrom(startedAt, snap.intervalSec) };
@@ -1320,6 +1482,13 @@ async function engineIteration() {
   let message = `Paid order ${orderNumber}: ${summary}. Total ${money(commit.total)}.`;
   if (paid.updated && paid.remaining === 0) {
     message += " Job complete; all items were ordered.";
+  } else if (paid.updated) {
+    if (paid.pending !== "none") {
+      message += ` Pending: ${paid.pending}. The next check is in ${snap.intervalSec}s.`;
+    }
+    if (paid.waiting > 0) {
+      message += ` Waiting for a choice: ${paid.waitingItems}. Use /choose.`;
+    }
   } else {
     message += ` Pending: ${paid.pending}. The next check is in ${snap.intervalSec}s.`;
   }
@@ -1491,13 +1660,25 @@ async function handleOrder(message, args) {
       const candidateItems = job.items.map((item) => ({ ...item }));
       const added = [];
       for (const line of lines) {
+        const waiting = candidateItems.find(
+          (item) => item.status === "needs_choice" && item.key === line.key
+        );
+        if (waiting) {
+          return {
+            reply:
+              `"${waiting.query}" is already waiting for a choice. ` +
+              "Use /choose with one of its options, or /cancel if you no longer want it.",
+          };
+        }
         const existing = candidateItems.find(
           (item) => item.status === "pending" && item.key === line.key
         );
         if (existing) {
           const oldQty = existing.qty;
           existing.qty += line.qty;
-          added.push(`${existing.query} +${line.qty} (now x${existing.qty}, was x${oldQty})`);
+          added.push(
+            `${displayItemName(existing)} +${line.qty} (now x${existing.qty}, was x${oldQty})`
+          );
         } else {
           const nextId =
             candidateItems.reduce((max, item) => Math.max(max, item.lineId), 0) + 1;
@@ -1521,10 +1702,15 @@ async function handleOrder(message, args) {
 
       job.items = candidateItems;
       saveJob(job);
+      wakeEngine();
+      const waiting = needsChoiceItems(job);
       return {
         reply:
           `Added: ${added.join(", ")}.\n` +
           `Pending now: ${formatPending(job)}.\n` +
+          (waiting.length
+            ? `Waiting for a choice: ${formatItemList(waiting)}. Use /choose.\n`
+            : "") +
           `The active order is not changed; new items are checked from the next round.`,
       };
     }
@@ -1587,10 +1773,26 @@ function formatJobStatus(job) {
         ? `${RESULT_LABELS[check.result] ?? check.result}` +
           `${check.checkedQty ? ` (checked x${check.checkedQty})` : ""}`
         : "not checked yet";
-      lines.push(`- ${item.query} x${item.qty} — ${result}`);
+      lines.push(`- ${displayItemName(item)} x${item.qty} — ${result}`);
     }
   } else {
     lines.push("", `${pendingLabel}: none`);
+  }
+
+  const waiting = needsChoiceItems(job);
+  if (waiting.length) {
+    lines.push("", active ? "Needs choice:" : "Choice not made:");
+    for (const item of waiting) {
+      const choices = item.choices ?? [];
+      lines.push(
+        `- [line ${item.lineId}] ${displayItemName(item)} x${item.qty} — ` +
+          `${choices.length} option(s)`
+      );
+      choices.forEach((choice, index) => {
+        lines.push(`  ${formatChoiceOption(choice, index)}`);
+      });
+      lines.push(`  Use /choose ${item.lineId} <number> for this item.`);
+    }
   }
 
   const inFlight = job.items.filter((item) => item.status === "in_flight");
@@ -1600,7 +1802,7 @@ function formatJobStatus(job) {
       const orderNumber =
         job.needsAttentionOrderNumber ?? job.currentOrderNumber ?? null;
       lines.push(
-        `- ${item.query} x${item.qty} — ${
+        `- ${displayItemName(item)} x${item.qty} — ${
           job.status === "needs_attention"
             ? `an order ${orderNumber ? `${orderNumber} ` : ""}may exist; check History`
             : "order attempt in progress; do not stop the daemon"
@@ -1613,7 +1815,7 @@ function formatJobStatus(job) {
   if (ordered.length) {
     lines.push("", "Ordered:");
     for (const item of ordered) {
-      lines.push(`- ${item.query} x${item.qty} — order ${item.orderNumber ?? "?"}`);
+      lines.push(`- ${displayItemName(item)} x${item.qty} — order ${item.orderNumber ?? "?"}`);
     }
   }
 
@@ -1701,6 +1903,199 @@ async function idleStatus() {
   );
 }
 
+async function loadCurrentMenu() {
+  const ctx = resolveContext();
+  const creds = getCredentials();
+  if (!creds.loginId || !creds.pin) {
+    throw new FatalError("LOGIN_ID/PIN are not configured in .env.");
+  }
+  const session = await ensureSession(creds.loginId, creds.pin);
+  const menu = await getMenu(session.internalId, ctx.session, ctx.odt);
+  return { ctx, session, menu };
+}
+
+function cleanMenuName(value) {
+  return String(value ?? "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .trim();
+}
+
+async function handleList(args) {
+  const query = String(args ?? "").trim();
+  if (query.length > 100) {
+    await sendOwnerMessage("List search is limited to 100 characters.");
+    return;
+  }
+
+  let ctx;
+  let menu;
+  try {
+    ({ ctx, menu } = await loadCurrentMenu());
+  } catch (err) {
+    log(`List failed: ${err.message}`);
+    let reply;
+    if (err instanceof RetryableError) {
+      reply = "No menu is published for the current session yet.";
+    } else if (isNonRetryable(err)) {
+      reply = "Could not load the menu: login was rejected. Check LOGIN_ID/PIN in .env; see local logs.";
+    } else {
+      reply = "Could not load the menu from FoodPark; see local logs.";
+    }
+    await sendOwnerMessage(reply);
+    return;
+  }
+
+  const sessionName = SESSION_NAMES[ctx.session];
+  const items = query ? rankMenuMatches(menu, query) : menu;
+  if (menu.length === 0) {
+    await sendOwnerMessage(`No menu items are published for ${sessionName} yet.`);
+    return;
+  }
+  if (items.length === 0) {
+    await sendOwnerMessage(
+      `No menu items match "${query}" in ${sessionName} · ${ctx.odt}.`
+    );
+    return;
+  }
+
+  const available = items.filter((item) => item.stock > 0);
+  const outOfStock = items.filter((item) => item.stock <= 0);
+  const lines = [];
+  lines.push(
+    query
+      ? `"${query}" in ${sessionName} · ${ctx.odt}: ${items.length} match(es)`
+      : `${sessionName} menu · ${ctx.odt}: ${available.length} available, ${outOfStock.length} out of stock`
+  );
+
+  if (available.length) {
+    lines.push("", "Available:");
+    available.forEach((item, index) => {
+      lines.push(
+        `${index + 1}. ${cleanMenuName(item.name)} — ${money(item.price)} (${formatStock(item.stock)})`
+      );
+    });
+  } else {
+    lines.push("", "No items are currently in stock.");
+  }
+
+  if (outOfStock.length) {
+    lines.push("", "Out of stock:");
+    for (const item of outOfStock) {
+      lines.push(`- ${cleanMenuName(item.name)} — ${money(item.price)}`);
+    }
+  }
+
+  lines.push(
+    "",
+    "Use /order item qty, item qty. Names are matched loosely; several matches will ask you to /choose."
+  );
+  await sendOwnerMessage(lines.join("\n"));
+}
+
+function parseChooseArgs(args) {
+  const tokens = String(args ?? "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 2) {
+    return {
+      error: "Usage: /choose <number>, or /choose <lineId> <number> when several items need a choice.",
+    };
+  }
+  const nums = tokens.map(Number);
+  if (!nums.every((n) => Number.isInteger(n) && n >= 1)) {
+    return { error: "Choice and line ID must be positive whole numbers." };
+  }
+  if (nums.length === 1) return { choice: nums[0] };
+  return { lineId: nums[0], choice: nums[1] };
+}
+
+async function handleChoose(args) {
+  const parsed = parseChooseArgs(args);
+  if (parsed.error) {
+    await sendOwnerMessage(parsed.error);
+    return;
+  }
+
+  const reply = await withJobLock(async () => {
+    const job = jobCache;
+    if (!job || job.status !== "running") {
+      return "No active job.";
+    }
+    if (job.cancelRequested) {
+      return "The job is cancelling. Wait for it to stop.";
+    }
+    if (Date.parse(job.deadline) <= Date.now()) {
+      if (job.phase !== "checking") {
+        return "The deadline passed while an order or payment is in progress. Wait for it to finish.";
+      }
+      job.status = "expired";
+      job.phase = "checking";
+      job.cancelRequested = false;
+      job.lastNotice = "deadline_reached";
+      job.lastNoticeAt = new Date().toISOString();
+      releaseLock();
+      saveJob(job);
+      return "The job deadline has passed; nothing else was ordered.";
+    }
+
+    const waiting = needsChoiceItems(job);
+    if (waiting.length === 0) {
+      return "No item is waiting for a choice.";
+    }
+
+    let target;
+    if (parsed.lineId === undefined) {
+      if (waiting.length > 1) {
+        return (
+          "Several items need a choice. Use /choose <lineId> <number>:\n" +
+          formatWaitingLines(waiting)
+        );
+      }
+      target = waiting[0];
+    } else {
+      target = waiting.find((item) => item.lineId === parsed.lineId);
+      if (!target) {
+        return (
+          `Line ${parsed.lineId} is not waiting for a choice. Waiting:\n` +
+          formatWaitingLines(waiting)
+        );
+      }
+    }
+
+    const choices = target.choices ?? [];
+    if (parsed.choice > choices.length) {
+      return `Invalid choice. Use a number from 1 to ${choices.length}.`;
+    }
+    const choice = choices[parsed.choice - 1];
+    if (!choice || typeof choice.name !== "string" || !choice.name.trim()) {
+      return "That option is no longer valid. Use /status to see the current choices.";
+    }
+
+    target.selectedName = cleanMenuName(choice.name);
+    target.selectedProductId =
+      typeof choice.productId === "string" ? choice.productId : null;
+    target.status = "pending";
+    target.choices = [];
+    target.lastCheck = null;
+    saveJob(job);
+    wakeEngine();
+
+    const remaining = needsChoiceItems(job);
+    if (remaining.length) {
+      return (
+        `Selected "${target.selectedName}" for "${target.query}" x${target.qty}.\n` +
+        "Still waiting for a choice:\n" +
+        formatWaitingLines(remaining) +
+        "\nUse /choose <lineId> <number>."
+      );
+    }
+    return `Selected "${target.selectedName}" for "${target.query}" x${target.qty}. Checking the order now.`;
+  });
+
+  await sendOwnerMessage(reply);
+}
+
 async function handleStatus() {
   const snapshot = await withJobLock(async () => {
     return jobCache ? JSON.parse(JSON.stringify(jobCache)) : null;
@@ -1758,12 +2153,16 @@ async function handlePing() {
 
 const HELP_TEXT = `Commands:
 /order item qty, item qty — start a job, or add to the running job
+/list [query] — list menu items for the current session; optional search
+/choose [line] <number> — choose when /order matched several items
 /status — read-only snapshot; never orders
 /cancel — stop at a safe point; refused during ordering/payment
 /ping — daemon and job state
 /help — this message
 
 Item names may contain spaces: /order Masala Dosa 2, Filter Coffee 1
+/order matches names loosely (so "Chicken Biryani" can find "Chicken Biryani
+with egg"). One match orders automatically; several matches ask you to /choose.
 The bot checks only pending items every INTERVAL seconds. It orders the
 available subset in one payment, keeps the rest pending, and sends text only.`;
 
@@ -1775,6 +2174,19 @@ async function handleMessage(message) {
   switch (parsed.command) {
     case "order":
       await handleOrder(message, parsed.args);
+      break;
+    case "list":
+      if (commandIsStale(message, 600)) return;
+      await handleList(parsed.args);
+      break;
+    case "choose":
+      if (commandIsStale(message, 300)) {
+        await sendOwnerMessage(
+          "Ignored an old /choose command. Use /status to see current choices."
+        );
+        return;
+      }
+      await handleChoose(parsed.args);
       break;
     case "status":
       if (commandIsStale(message, 600)) return;

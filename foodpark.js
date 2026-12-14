@@ -504,6 +504,101 @@ export function searchMenu(items, query) {
   );
 }
 
+function normalizeMenuText(value) {
+  return String(value ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function editDistance(a, b) {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j++) {
+      current[j] = Math.min(
+        previous[j] + 1,
+        current[j - 1] + 1,
+        previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+    }
+    previous = current;
+  }
+  return previous[b.length];
+}
+
+function tokenSimilarity(a, b) {
+  if (a === b) return 1;
+  if (Math.min(a.length, b.length) < 3) return 0;
+  if (a.startsWith(b) || b.startsWith(a)) {
+    const ratio = Math.min(a.length, b.length) / Math.max(a.length, b.length);
+    return ratio >= 0.6 ? 0.9 : 0;
+  }
+  const maxLength = Math.max(a.length, b.length);
+  const similarity = 1 - editDistance(a, b) / maxLength;
+  return similarity >= 0.8 ? similarity : 0;
+}
+
+function tokenCoverage(queryTokens, targetTokens) {
+  if (queryTokens.length === 0) return 0;
+  let matched = 0;
+  for (const queryToken of queryTokens) {
+    let best = 0;
+    for (const targetToken of targetTokens) {
+      const similarity = tokenSimilarity(queryToken, targetToken);
+      if (similarity > best) best = similarity;
+    }
+    matched += best;
+  }
+  return matched / queryTokens.length;
+}
+
+// Rank menu items by semantic similarity to the query. Exact names win;
+// otherwise all reasonable candidates are returned so the caller can either
+// order a unique match or ask the user to choose among several.
+export function rankMenuMatches(items, query) {
+  const normalized = normalizeMenuText(query);
+  if (!normalized) return [];
+  const queryTokens = normalized.split(" ");
+
+  const scored = [];
+  for (const item of items) {
+    const name = normalizeMenuText(item.name);
+    if (!name) continue;
+    const nameTokens = name.split(" ");
+    const subTokens = normalizeMenuText(item.sub).split(" ").filter(Boolean);
+    const stallTokens = normalizeMenuText(item.stall).split(" ").filter(Boolean);
+    const nameCoverage = tokenCoverage(queryTokens, nameTokens);
+    const extraCoverage = tokenCoverage(queryTokens, [
+      ...nameTokens,
+      ...subTokens,
+      ...stallTokens,
+    ]);
+
+    let score = 0;
+    if (name === normalized) score = 1000;
+    else if (name.startsWith(`${normalized} `)) score = 900 + nameCoverage * 50;
+    else if (name.includes(normalized)) score = 800 + nameCoverage * 50;
+    else if (nameCoverage >= 0.75) score = 600 + nameCoverage * 100;
+    else if (extraCoverage >= 0.9) score = 400 + extraCoverage * 100;
+    else continue;
+
+    scored.push({ item, score });
+  }
+
+  scored.sort(
+    (a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name)
+  );
+  const exact = scored.filter((entry) => entry.score === 1000);
+  return (exact.length ? exact : scored).map((entry) => entry.item);
+}
+
 export function printMenu(items) {
   items.forEach((item, index) => {
     const bits = [`${String(index + 1).padStart(3)}. ${item.name}`];

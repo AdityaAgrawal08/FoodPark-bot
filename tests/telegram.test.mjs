@@ -120,6 +120,23 @@ function stageC() {
   ];
 }
 
+function stageD() {
+  foodpark.menu = [
+    menuItem(10, "Item 1", 40, 5),
+    menuItem(11, "Chicken Biryani with egg", 120, 5),
+    menuItem(12, "Chicken 65", 90, 5),
+  ];
+}
+
+function stageE() {
+  foodpark.menu = [
+    menuItem(10, "Item 1", 40, 5),
+    menuItem(11, "Chicken Biryani with egg", 120, 5),
+    menuItem(13, "Chicken Biryani with chicken", 140, 5),
+    menuItem(12, "Chicken 65", 90, 5),
+  ];
+}
+
 function pushUpdate(text, { from = CHAT_ID, chat = CHAT_ID, date = null, type = "private" } = {}) {
   const update = {
     update_id: telegram.nextUpdateId++,
@@ -400,17 +417,156 @@ async function main() {
   assert.equal(foodpark.inserted.length, insertsBeforeCancel, "status must not order");
   stageB();
 
+  // /list is read-only and shows prices/stock for the current session.
+  const insertsBeforeList = foodpark.inserted.length;
+  const listStart = telegram.sent.length;
+  pushUpdate("/list");
+  await waitFor(
+    () =>
+      telegram.sent
+        .slice(listStart)
+        .some(
+          (entry) =>
+            entry.text.includes("menu ·") &&
+            entry.text.includes("Available:") &&
+            entry.text.includes("Item 1") &&
+            entry.text.includes("₹40.00")
+        ),
+    "menu list"
+  );
+  assert.equal(foodpark.inserted.length, insertsBeforeList, "/list must not order");
+  assert.equal(foodpark.payments.length, 2, "/list must not pay");
+
+  // A unique loose match orders automatically, without a choice prompt.
+  rmSync(join(ordersDir, "state.json"), { force: true });
+  stageD();
+  const insertsBeforeSemantic = foodpark.inserted.length;
+  const semanticStart = telegram.sent.length;
+  pushUpdate("/order Chicken Biryani 1");
+  await waitFor(
+    () => foodpark.inserted.length === insertsBeforeSemantic + 1,
+    "semantic match order"
+  );
+  const semanticOrder = foodpark.inserted[insertsBeforeSemantic];
+  assert.deepEqual(
+    semanticOrder.items.map((item) => [item.ides, item.quantity]),
+    [["Chicken Biryani with egg", 1]]
+  );
+  assert.ok(
+    !telegram.sent
+      .slice(semanticStart)
+      .some((entry) =>
+        entry.text.includes('"Chicken Biryani" matches')
+      ),
+    "a unique match must not ask for a choice"
+  );
+  await waitFor(
+    () =>
+      telegram.sent
+        .slice(semanticStart)
+        .some((entry) =>
+          entry.text.includes("Job complete; all items were ordered.")
+        ),
+    "semantic job completion"
+  );
+
+  // One available item can be paid while another waits for a choice.
+  rmSync(join(ordersDir, "state.json"), { force: true });
+  stageE();
+  const insertsBeforeChoice = foodpark.inserted.length;
+  const choiceStart = telegram.sent.length;
+  pushUpdate("/order Item 1 1, Chicken Biryani 1");
+  await waitFor(
+    () => foodpark.inserted.length === insertsBeforeChoice + 1,
+    "available part before choice"
+  );
+  const availableOrder = foodpark.inserted[insertsBeforeChoice];
+  assert.deepEqual(
+    availableOrder.items.map((item) => [item.ides, item.quantity]),
+    [["Item 1", 1]]
+  );
+  await waitFor(
+    () =>
+      telegram.sent
+        .slice(choiceStart)
+        .some(
+          (entry) =>
+            entry.text.includes('"Chicken Biryani" matches 2 item(s)') &&
+            entry.text.includes("Chicken Biryani with chicken") &&
+            entry.text.includes("Chicken Biryani with egg") &&
+            entry.text.includes("Reply /choose <number>")
+        ),
+    "choice prompt"
+  );
+  await waitFor(
+    () =>
+      telegram.sent
+        .slice(choiceStart)
+        .some((entry) => entry.text.includes("Waiting for a choice:")),
+    "job waiting for a choice after partial payment"
+  );
+
+  const statusChoiceStart = telegram.sent.length;
+  pushUpdate("/status");
+  await waitFor(
+    () =>
+      telegram.sent
+        .slice(statusChoiceStart)
+        .some(
+          (entry) =>
+            entry.text.includes("Needs choice:") &&
+            entry.text.includes("[line 2]") &&
+            entry.text.includes("Use /choose 2 <number>")
+        ),
+    "status choice details"
+  );
+
+  const insertsBeforeInvalidChoice = foodpark.inserted.length;
+  pushUpdate("/choose 9");
+  await waitForText("Invalid choice. Use a number from 1 to 2.");
+  await sleep(300);
+  assert.equal(
+    foodpark.inserted.length,
+    insertsBeforeInvalidChoice,
+    "invalid choice must not order"
+  );
+
+  const insertedThroughChoice = foodpark.inserted.length;
+  pushUpdate("/choose 2 1");
+  await waitFor(
+    () => foodpark.inserted.length === insertedThroughChoice + 1,
+    "chosen item order"
+  );
+  const chosenOrder = foodpark.inserted[insertedThroughChoice];
+  assert.deepEqual(
+    chosenOrder.items.map((item) => [item.ides, item.quantity]),
+    [["Chicken Biryani with chicken", 1]]
+  );
+  await waitForText(
+    'Selected "Chicken Biryani with chicken" for "Chicken Biryani" x1.'
+  );
+  await waitFor(
+    () =>
+      telegram.sent
+        .slice(choiceStart)
+        .some((entry) =>
+          entry.text.includes("Job complete; all items were ordered.")
+        ),
+    "chosen job completion"
+  );
+
   // Unauthorized user: no reply and no action.
+  const insertsAfterChoiceTests = foodpark.inserted.length;
   const sentBeforeUnauthorized = telegram.sent.length;
   pushUpdate("/order Item 1 5", { from: OTHER_ID, chat: OTHER_ID });
   await sleep(600);
   assert.equal(telegram.sent.length, sentBeforeUnauthorized);
-  assert.equal(foodpark.inserted.length, insertsBeforeCancel);
+  assert.equal(foodpark.inserted.length, insertsAfterChoiceTests);
 
   // Stale /order is rejected before it can start a job.
   pushUpdate("/order Item 1 1", { date: Math.floor(Date.now() / 1000) - 3600 });
   await waitForText("Ignored an old /order command.");
-  assert.equal(foodpark.inserted.length, insertsBeforeCancel);
+  assert.equal(foodpark.inserted.length, insertsAfterChoiceTests);
 
   // Crash recovery: a persisted paying phase must never be retried.
   await stopDaemon();

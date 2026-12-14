@@ -39,7 +39,9 @@ Run one daemon only (`state/daemon.lock`). The daemon uses the shared order lock
 
 | Command | Behavior |
 |---|---|
-| `/order item 1, item 2 2` | Start a job, or add items/quantities to the running job. Items are comma- or newline-separated; the last token of each segment is the quantity. Quote names if needed: `/order "Combo 2" 1, Idli 2`. |
+| `/order item 1, item 2 2` | Start a job, or add items/quantities to the running job. Items are comma- or newline-separated; the last token of each segment is the quantity. Quote names if needed: `/order "Combo 2" 1, Idli 2`. Names are matched loosely against the current session menu. |
+| `/list [query]` | List the current session menu with prices and stock. An optional query uses the same loose matching as `/order`. Read-only. |
+| `/choose [line] <number>` | Pick one of the menu matches when `/order` reports several candidates. With one waiting item, `/choose <number>` is enough; otherwise use `/choose <lineId> <number>`. |
 | `/status` | Read-only snapshot. If a job is running, shows its state. If idle, does one session/menu/guard check. Never orders. |
 | `/cancel` | Stop at a safe point. Refused while an order or payment is in progress. |
 | `/ping` | Daemon uptime, job phase and order-lock state. |
@@ -47,12 +49,14 @@ Run one daemon only (`state/daemon.lock`). The daemon uses the shared order lock
 
 `/order` is the authorization; there is no confirmation button and no remote `--force`. Only private chats from the allowlisted chat ID and user ID are accepted. Stale `/order` commands older than 5 minutes are ignored.
 
+Name matching is deliberately forgiving, so `/order Chicken Biryani 1` can match a menu entry named `Chicken Biryani with egg`. If exactly one item matches, it is ordered automatically. If several items match, the bot lists them with numbers and waits for `/choose`; it does not guess.
+
 ### How an order job works
 
 Each round checks only **pending** items every `INTERVAL` seconds (default 10):
 
 1. Fetch the current session menu.
-2. Resolve each pending item; ambiguous, missing, invalid or short-stock items stay pending.
+2. Resolve each pending item; a unique loose match is used automatically. Multiple matches move the item to `needs_choice` and send a numbered list. Missing, invalid or short-stock items stay pending.
 3. Order all currently available pending items together, with exact quantities, in one order.
 4. Pay once, record the guard state, and send a text confirmation.
 5. Mark those items ordered; keep unavailable items pending.
