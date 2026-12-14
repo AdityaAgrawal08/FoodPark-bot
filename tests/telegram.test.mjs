@@ -373,6 +373,33 @@ async function main() {
   await waitForText("Job cancelled.");
   assert.equal(foodpark.inserted.length, insertsBeforeCancel, "cancel must not order");
 
+  // A cancelled job must be labelled as the last job, not as active pending work.
+  foodpark.menu = 0;
+  const cancelledStatusStart = telegram.sent.length;
+  pushUpdate("/status");
+  await waitFor(
+    () =>
+      telegram.sent
+        .slice(cancelledStatusStart)
+        .some(
+          (entry) =>
+            entry.text.includes("Last job") &&
+            entry.text.includes("Not ordered:") &&
+            entry.text.includes("Item 5 x1") &&
+            entry.text.includes("Menu: not published yet")
+        ),
+    "cancelled status report"
+  );
+  const cancelledStatus = telegram.sent
+    .slice(cancelledStatusStart)
+    .map((entry) => entry.text)
+    .join("\n");
+  assert.ok(!cancelledStatus.includes("Status check failed"), cancelledStatus);
+  assert.ok(!cancelledStatus.includes("cancelled (checking)"), cancelledStatus);
+  assert.ok(!cancelledStatus.includes("Pending:"), cancelledStatus);
+  assert.equal(foodpark.inserted.length, insertsBeforeCancel, "status must not order");
+  stageB();
+
   // Unauthorized user: no reply and no action.
   const sentBeforeUnauthorized = telegram.sent.length;
   pushUpdate("/order Item 1 5", { from: OTHER_ID, chat: OTHER_ID });

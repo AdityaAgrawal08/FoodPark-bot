@@ -1568,13 +1568,19 @@ async function handleOrder(message, args) {
 
 function formatJobStatus(job) {
   const lines = [];
-  lines.push(`Job ${job.jobId}: ${job.status} (${job.phase})`);
+  const active = job.status === "running";
+  lines.push(
+    active
+      ? `Job ${job.jobId}: ${job.status} (${job.phase})`
+      : `Last job ${job.jobId}: ${job.status}`
+  );
   lines.push(`Started: ${new Date(job.createdAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })}`);
   lines.push(`Deadline: ${new Date(job.deadline).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })}`);
 
   const pending = pendingItems(job);
+  const pendingLabel = active ? "Pending" : "Not ordered";
   if (pending.length) {
-    lines.push("", "Pending:");
+    lines.push("", `${pendingLabel}:`);
     for (const item of pending) {
       const check = item.lastCheck;
       const result = check
@@ -1584,7 +1590,7 @@ function formatJobStatus(job) {
       lines.push(`- ${item.query} x${item.qty} — ${result}`);
     }
   } else {
-    lines.push("", "Pending: none");
+    lines.push("", `${pendingLabel}: none`);
   }
 
   const inFlight = job.items.filter((item) => item.status === "in_flight");
@@ -1643,39 +1649,56 @@ async function idleStatus() {
   try {
     ctx = resolveContext();
   } catch (err) {
-    return `Idle. Status check failed: ${err.message}`;
+    return `No active job. Status check failed: ${err.message}`;
   }
 
   const creds = getCredentials();
   if (!creds.loginId || !creds.pin) {
-    return "Idle. LOGIN_ID/PIN are not configured in .env.";
+    return "No active job. LOGIN_ID/PIN are not configured in .env.";
   }
 
+  let session;
   try {
-    const session = await ensureSession(creds.loginId, creds.pin);
-    const menu = await getMenu(session.internalId, ctx.session, ctx.odt);
-    let guardText = "clear";
-    try {
-      const guard = evaluateGuard(
-        readOrderState()?.lastOrder,
-        ctx,
-        session.regNo,
-        CFG.cooldownMinutes
-      );
-      if (guard) guardText = "blocked (already paid in this session)";
-    } catch {
-      guardText = "order state unreadable";
-    }
-    return (
-      `No active job.\n` +
-      `Session: ${SESSION_NAMES[ctx.session]} · ${ctx.odt}\n` +
-      `Menu: ${menu.length} item(s)\n` +
-      `Guard: ${guardText}`
-    );
+    session = await ensureSession(creds.loginId, creds.pin);
   } catch (err) {
-    log(`Idle status check failed: ${err.message}`);
-    return "No active job. Status check failed; see local logs.";
+    log(`Idle status login failed: ${err.message}`);
+    return isNonRetryable(err)
+      ? "No active job. Login failed. Check LOGIN_ID/PIN in .env; see local logs."
+      : "No active job. Could not reach FoodPark; see local logs.";
   }
+
+  let guardText = "clear";
+  try {
+    const guard = evaluateGuard(
+      readOrderState()?.lastOrder,
+      ctx,
+      session.regNo,
+      CFG.cooldownMinutes
+    );
+    if (guard) guardText = "blocked (already paid in this session)";
+  } catch {
+    guardText = "order state unreadable";
+  }
+
+  let menuText;
+  try {
+    const menu = await getMenu(session.internalId, ctx.session, ctx.odt);
+    menuText = `${menu.length} item(s)`;
+  } catch (err) {
+    if (err instanceof RetryableError) {
+      menuText = `not published yet (${SESSION_NAMES[ctx.session]} may not have started)`;
+    } else {
+      log(`Idle status menu check failed: ${err.message}`);
+      menuText = "unavailable; see local logs";
+    }
+  }
+
+  return (
+    `No active job.\n` +
+    `Session: ${SESSION_NAMES[ctx.session]} · ${ctx.odt}\n` +
+    `Menu: ${menuText}\n` +
+    `Guard: ${guardText}`
+  );
 }
 
 async function handleStatus() {
