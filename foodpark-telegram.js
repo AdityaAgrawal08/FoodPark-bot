@@ -1808,8 +1808,15 @@ async function pollLoop() {
         log("Another process is polling this Telegram bot token. Stopping.");
         return false;
       }
-      if (err.code === 401 || err.code === 404 || (err.code >= 400 && err.code < 500 && err.code !== 429)) {
-        log("Telegram rejected the bot token or request. Stopping.");
+      if (err.code === 401 || err.code === 404) {
+        log(
+          `Telegram rejected TELEGRAM_BOT_TOKEN (HTTP ${err.code}). ` +
+            "Get a valid token from @BotFather, update .env, and restart."
+        );
+        return false;
+      }
+      if (err.code >= 400 && err.code < 500 && err.code !== 429) {
+        log("Telegram rejected the request. Stopping.");
         return false;
       }
       const waitMs = err.retryAfter ? err.retryAfter * 1000 : 3000;
