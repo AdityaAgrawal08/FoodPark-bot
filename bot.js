@@ -14,82 +14,40 @@ import { parseArgs } from "node:util";
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import {
-  readFileSync,
-  mkdirSync,
-  writeFileSync,
-  openSync,
-  closeSync,
-  unlinkSync,
-  renameSync,
-  statSync,
-} from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { inflateSync } from "node:zlib";
-
-const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
-if (nodeMajor < 20 || (nodeMajor === 20 && nodeMinor < 12)) {
-  console.error(`Node.js 20.12+ is required (you have ${process.versions.node}).`);
-  process.exit(1);
-}
-
-const ENV_PATH = fileURLToPath(new URL(".env", import.meta.url));
-const ORDERS_DIR = new URL("./orders/", import.meta.url);
-const STATE_PATH = new URL("state.json", ORDERS_DIR);
-const LOCK_PATH = new URL(".lock", ORDERS_DIR);
-
-function readDotEnv() {
-  const result = {};
-  try {
-    const text = readFileSync(ENV_PATH, "utf8");
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#")) continue;
-
-      const eq = line.indexOf("=");
-      if (eq < 1) continue;
-
-      const key = line.slice(0, eq).trim();
-      let value = line.slice(eq + 1).trim();
-      if (
-        (value.startsWith('"') && value.endsWith('"')) ||
-        (value.startsWith("'") && value.endsWith("'"))
-      ) {
-        value = value.slice(1, -1);
-      }
-      result[key] = value;
-    }
-  } catch {
-    /* no .env */
-  }
-  return result;
-}
-
-// Real environment variables win, then .env. Re-read every time so credentials
-// can be filled in while the bot is already waiting.
-function envValue(key) {
-  const fromProcess = process.env[key];
-  if (fromProcess !== undefined && fromProcess !== "") return fromProcess;
-  return readDotEnv()[key];
-}
-
-const API_BASE = envValue("FOODPARK_API") || "https://foodparkcc.fpcc.workers.dev";
-const SITE_URL = "https://foodparkcc.pages.dev";
-const SESSION_NAMES = { 1: "Breakfast", 2: "Lunch", 3: "Snacks", 4: "Dinner" };
-const MONTHS = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-];
+import {
+  ORDERS_DIR,
+  SITE_URL,
+  SESSION_NAMES,
+  FatalError,
+  RetryableError,
+  api,
+  clock,
+  round2,
+  money,
+  sleep,
+  envValue,
+  getCredentials,
+  resolveContext,
+  ensureSession,
+  getMenu,
+  searchMenu,
+  printMenu,
+  getBalance,
+  readOrderState,
+  writeOrderState,
+  guardDetails,
+  evaluateGuard,
+  checkOrderGuard,
+  acquireLock,
+  getOrderNumber,
+  buildOrderPayload,
+  insertOrder,
+  payOrder,
+  isNonRetryable,
+} from "./foodpark.js";
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -159,236 +117,6 @@ Environment (.env):
   WEBHOOK_URL            Optional URL; receives JSON notifications
 `;
 
-class FatalError extends Error {}
-class RetryableError extends Error {}
-
-function clock() {
-  return new Date().toLocaleTimeString("en-IN", {
-    timeZone: "Asia/Kolkata",
-    hour12: false,
-  });
-}
-
-function round2(n) {
-  return Math.round((n + Number.EPSILON) * 100) / 100;
-}
-
-function money(n) {
-  return `\u20b9${n.toFixed(2)}`;
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-// ---------------------------------------------------------------------------
-// Persistent paid-order guard and single-instance lock
-// ---------------------------------------------------------------------------
-
-const STATE_VERSION = 1;
-
-function formatPaidAt(value) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value ?? "unknown");
-  return date.toLocaleString("en-IN", {
-    timeZone: "Asia/Kolkata",
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
-}
-
-function readOrderState() {
-  try {
-    const text = readFileSync(STATE_PATH, "utf8");
-    if (!text.trim()) return null;
-    const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object") {
-      throw new Error("state file is not an object");
-    }
-    return parsed;
-  } catch (err) {
-    if (err.code === "ENOENT") return null;
-    throw new FatalError(
-      `Could not read ${fileURLToPath(STATE_PATH)}: ${err.message}. ` +
-        `Inspect or delete that file, or pass --force.`
-    );
-  }
-}
-
-function writeOrderState(lastOrder) {
-  try {
-    mkdirSync(ORDERS_DIR, { recursive: true });
-    const tmp = new URL(`state.json.tmp-${process.pid}`, ORDERS_DIR);
-    writeFileSync(
-      tmp,
-      `${JSON.stringify({ version: STATE_VERSION, lastOrder }, null, 2)}\n`
-    );
-    renameSync(tmp, STATE_PATH);
-  } catch (err) {
-    console.warn(`\nWARNING: could not save the paid-order guard state: ${err.message}`);
-    console.warn("The bot will still stop; do not re-run it without checking History.");
-  }
-}
-
-function guardDetails(last) {
-  return (
-    `order ${last.orderNumber ?? "?"} ` +
-    `(${last.item ?? "?"} x${last.qty ?? "?"}, ${money(Number(last.total) || 0)}) ` +
-    `paid ${formatPaidAt(last.paidAt)}`
-  );
-}
-
-function evaluateGuard(lastOrder, ctx, loginId, cooldownMinutes) {
-  if (!lastOrder) return null;
-  if (lastOrder.loginId && loginId && lastOrder.loginId !== loginId) return null;
-
-  const sameSession =
-    lastOrder.date === ctx.odt && String(lastOrder.sessionNo) === String(ctx.session);
-  const paidAt = Date.parse(lastOrder.paidAt);
-  const ageMinutes = Number.isFinite(paidAt) ? (Date.now() - paidAt) / 60000 : Infinity;
-  const withinCooldown =
-    cooldownMinutes > 0 && Number.isFinite(paidAt) && ageMinutes < cooldownMinutes;
-
-  if (!sameSession && !withinCooldown) return null;
-
-  return {
-    lastOrder,
-    sameSession,
-    withinCooldown,
-    ageMinutes,
-    reason: sameSession
-      ? `this ${SESSION_NAMES[ctx.session]} session already has a paid order`
-      : `the last paid order was ${Math.max(0, Math.round(ageMinutes))} min ago ` +
-        `(cooldown ${cooldownMinutes} min)`,
-  };
-}
-
-function checkOrderGuard(lastOrder, ctx, loginId, cooldownMinutes) {
-  const guard = evaluateGuard(lastOrder, ctx, loginId, cooldownMinutes);
-  if (!guard) return;
-  throw new FatalError(
-    `Refusing to order: ${guard.reason}. Details: ${guardDetails(guard.lastOrder)}. ` +
-      `Pass --force to override.`
-  );
-}
-
-function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err.code === "EPERM";
-  }
-}
-
-function readLockOwner() {
-  try {
-    return JSON.parse(readFileSync(LOCK_PATH, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-let lockHeld = false;
-
-function releaseLock() {
-  if (!lockHeld) return;
-  lockHeld = false;
-  try {
-    const owner = JSON.parse(readFileSync(LOCK_PATH, "utf8"));
-    if (owner?.pid !== process.pid) return;
-    unlinkSync(LOCK_PATH);
-  } catch {
-    /* already gone or unreadable */
-  }
-}
-
-function acquireLock() {
-  mkdirSync(ORDERS_DIR, { recursive: true });
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let fd;
-    try {
-      fd = openSync(LOCK_PATH, "wx");
-    } catch (err) {
-      if (err.code !== "EEXIST") {
-        throw new FatalError(
-          `Could not create ${fileURLToPath(LOCK_PATH)}: ${err.message}`
-        );
-      }
-
-      const owner = readLockOwner();
-      if (owner && isProcessAlive(owner.pid)) {
-        throw new FatalError(
-          `Another bot instance is already running (PID ${owner.pid}). ` +
-            `Stop it first, or delete ${fileURLToPath(LOCK_PATH)} if it is stale.`
-        );
-      }
-
-      if (!owner) {
-        let ageMs = Infinity;
-        try {
-          ageMs = Date.now() - statSync(LOCK_PATH).mtimeMs;
-        } catch {
-          /* vanished */
-        }
-        if (ageMs < 10_000) {
-          throw new FatalError(
-            `The lock file ${fileURLToPath(LOCK_PATH)} is being created. ` +
-              `Try again in a few seconds.`
-          );
-        }
-      }
-
-      try {
-        unlinkSync(LOCK_PATH);
-      } catch {
-        /* someone else cleaned it */
-      }
-      continue;
-    }
-
-    try {
-      writeFileSync(
-        fd,
-        `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`
-      );
-    } catch (err) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-      try {
-        unlinkSync(LOCK_PATH);
-      } catch {
-        /* ignore */
-      }
-      throw new FatalError(
-        `Could not write ${fileURLToPath(LOCK_PATH)}: ${err.message}`
-      );
-    }
-
-    closeSync(fd);
-    lockHeld = true;
-
-    process.on("exit", releaseLock);
-    for (const [signal, code] of [
-      ["SIGINT", 130],
-      ["SIGTERM", 143],
-    ]) {
-      process.on(signal, () => {
-        releaseLock();
-        process.exit(code);
-      });
-    }
-    return;
-  }
-
-  throw new FatalError(`Could not acquire ${fileURLToPath(LOCK_PATH)}.`);
-}
-
 // ---------------------------------------------------------------------------
 // Notifications
 // ---------------------------------------------------------------------------
@@ -435,188 +163,6 @@ function notify(event, title, message, opts = {}) {
   }
   if (opts.desktop) desktopNotify(title, message);
   webhookNotify(event, title, message);
-}
-
-async function api(path, body) {
-  const res = await fetch(API_BASE + path, {
-    method: body === undefined ? "GET" : "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/javascript, */*; q=0.01",
-      "User-Agent": "FoodParkBot/1.0 (personal use)",
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(60_000),
-  });
-
-  const text = await res.text();
-  if (!res.ok) {
-    const err = new Error(`${path} -> HTTP ${res.status}: ${text.slice(0, 200)}`);
-    err.status = res.status;
-    throw err;
-  }
-  if (text.trim().startsWith("<")) {
-    throw new Error(`${path} returned HTML (blocked by Cloudflare?)`);
-  }
-
-  try {
-    return JSON.parse(text);
-  } catch {
-    return text;
-  }
-}
-
-function istParts() {
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Kolkata",
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    weekday: "long",
-    hour: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(new Date());
-
-  const get = (type) => parts.find((p) => p.type === type)?.value ?? "";
-  const monthIndex = Number(get("month"));
-
-  return {
-    day: get("day"),
-    month: MONTHS[monthIndex - 1] ?? "Jan",
-    year: get("year"),
-    weekday: get("weekday").toUpperCase(),
-    hour: Number(get("hour")),
-  };
-}
-
-function resolveContext(overrideSession) {
-  const p = istParts();
-  const auto = p.hour < 11 ? "1" : p.hour < 15 ? "2" : p.hour < 18 ? "3" : "4";
-  const session = overrideSession ?? auto;
-  if (!SESSION_NAMES[session]) {
-    throw new FatalError(`Invalid session "${session}" (use 1-4).`);
-  }
-
-  return {
-    ...p,
-    session,
-    auto,
-    odt: `${p.day}-${p.month}-${p.year}`,
-  };
-}
-
-function getCredentials() {
-  let loginId = String(envValue("LOGIN_ID") ?? "").trim();
-  let pin = String(envValue("PIN") ?? "").trim();
-
-  if (loginId === "your_login_id") loginId = "";
-  if (pin === "your_pin") pin = "";
-
-  return { loginId, pin };
-}
-
-let cachedAuth = null;
-let paidOrder = null;
-
-async function ensureSession(loginId, pin) {
-  if (cachedAuth && cachedAuth.regNo === loginId && cachedAuth.pin === pin) {
-    return cachedAuth;
-  }
-
-  const data = await api("/api/GetOTPChecking", { MobileNo: loginId, OtpNo: pin });
-
-  if (!Array.isArray(data) || data.length === 0) {
-    throw new FatalError(`Login failed: ${JSON.stringify(data).slice(0, 200)}`);
-  }
-
-  const row = data[0];
-  const status = String(row.OtpSts ?? "");
-  if (!status.includes("Success") && !status.includes("duplicate")) {
-    throw new FatalError(`Login rejected: ${status || "no status returned"}`);
-  }
-
-  const parts = status.split("|");
-  if (parts.length <= 6) {
-    throw new FatalError(`Unexpected login response: ${status.slice(0, 120)}`);
-  }
-
-  cachedAuth = {
-    regNo: loginId,
-    internalId: parts[6],
-    logId: row.logid || "1",
-    name: parts[5] || "Student",
-    pin,
-  };
-
-  console.log(`  Logged in as ${cachedAuth.name} (${cachedAuth.regNo}).`);
-  return cachedAuth;
-}
-
-async function getMenu(internalId, sessionNo, odt) {
-  const raw = await api("/api/GetOptionMenuItems", {
-    DocumentNo: "6",
-    SessionNo: sessionNo,
-    mobno: internalId,
-    flg: "2",
-    oid: "2",
-    odt,
-  });
-
-  if (!Array.isArray(raw)) {
-    throw new RetryableError(
-      `Menu unavailable for ${SESSION_NAMES[sessionNo]} (server said: ${JSON.stringify(raw).slice(0, 120)}).`
-    );
-  }
-
-  return raw.map((x) => {
-    const stock = Number(x.StockQty !== undefined ? x.StockQty : 999);
-    const price = Number(x.retrt || x.rt || 0);
-    return {
-      pid: String(x.meitid || x.pid || ""),
-      name: String(x.meitdes || x.ides || x.dispname || "").trim(),
-      sub: x.dispname || "",
-      stall: x.skudes || "",
-      price: Number.isFinite(price) ? price : 0,
-      stock: Number.isFinite(stock) ? stock : 999,
-      sku: x.skuid === undefined || x.skuid === null ? "" : String(x.skuid),
-      tb: x.tb,
-      sname: x.odtdes,
-      type: x.type || "P",
-    };
-  });
-}
-
-function searchMenu(items, query) {
-  const q = query.trim().toLowerCase();
-  const exact = items.filter((i) => i.name.toLowerCase() === q);
-  if (exact.length) return exact;
-
-  return items.filter((i) =>
-    [i.name, i.sub, i.stall].some((field) => String(field).toLowerCase().includes(q))
-  );
-}
-
-function printMenu(items) {
-  items.forEach((item, index) => {
-    const bits = [`${String(index + 1).padStart(3)}. ${item.name}`];
-    if (item.sub && item.sub !== item.name) bits.push(`- ${item.sub}`);
-    bits.push(money(item.price));
-    if (item.stall) bits.push(`[${item.stall}]`);
-    if (item.stock < 999) bits.push(`(${item.stock} left)`);
-    console.log(bits.join("  "));
-  });
-}
-
-async function getBalance(regNo) {
-  try {
-    const data = await api(`/api/getstudWBalinfo?rno=${encodeURIComponent(regNo)}`);
-    if (Array.isArray(data) && data[0] && data[0].bal !== undefined) {
-      return Number(data[0].bal);
-    }
-  } catch {
-    /* balance is optional */
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1010,95 +556,8 @@ async function runStatus(opts) {
   return "status";
 }
 
-async function getOrderNumber(internalId) {
-  const rows = await api("/api/GetOrderIdDetails", {
-    MobileNo: internalId,
-    TableNo: "1",
-  });
-  if (!Array.isArray(rows) || rows.length === 0) {
-    throw new RetryableError(
-      `Could not get an order number: ${JSON.stringify(rows).slice(0, 200)}`
-    );
-  }
-
-  const orderNo = rows[0].OrderNo || rows[0].OrderNumber;
-  if (!orderNo) throw new RetryableError("Order number missing from server response.");
-  return String(orderNo);
-}
-
-function buildOrderPayload(item, qty, ctx, session, orderNumber) {
-  const amount = round2(item.price * qty);
-
-  // Exactly one line item. Nothing else is ever sent to the server, so the
-  // order contains only the requested product and only the requested quantity.
-  return {
-    items: [
-      {
-        productId: `${item.sku}_${item.pid}_${item.tb}`,
-        quantity: qty,
-        ides: item.name,
-        rt: item.price,
-        amt: amount,
-        tp: item.type || "P",
-        odt: ctx.odt,
-        odtdes: ctx.weekday,
-        tb: item.tb,
-        pid: item.pid,
-        dtstr: ctx.odt,
-        ldes: item.sub || "",
-        cal: "",
-        sname: item.sname,
-        skid: item.sku,
-        flag: 1,
-        optcls: "",
-      },
-    ],
-    OrderNumber: orderNumber,
-    TableNo: "1",
-    ItemTotal: amount.toFixed(2),
-    OutLetId: "2",
-    MobileNo: session.internalId,
-    RefNo: "",
-  };
-}
-
-async function insertOrder(payload) {
-  // The website waits 250 ms after reserving the order number before the
-  // first insert attempt, so match that timing.
-  await sleep(250);
-
-  let last;
-  for (let attempt = 1; attempt <= 4; attempt++) {
-    last = await api("/api/GetOutletListInsert", payload);
-    if (last !== 0 && last !== "0") return last;
-
-    if (attempt < 4) {
-      const wait = attempt === 1 ? 1000 : 2000;
-      console.warn(`  insert returned 0 (attempt ${attempt}/4), retrying in ${wait}ms...`);
-      await sleep(wait);
-    }
-  }
-
-  throw new FatalError(
-    `Order insert failed after 4 attempts (last: ${JSON.stringify(last)}).`
-  );
-}
-
-async function payOrder(session, orderNumber, amount) {
-  const result = await api("/api/OnlineWPayment", {
-    MobileNo: session.internalId,
-    OrderNumber: orderNumber,
-    OrderAmount: amount.toFixed(2),
-    ouid: "2",
-    Otp: session.pin,
-    p1: session.regNo,
-  });
-
-  if (typeof result !== "string" || !result.startsWith("1|")) {
-    throw new FatalError(`Payment not accepted: ${JSON.stringify(result).slice(0, 300)}`);
-  }
-  return result;
-}
+// Payment is final for the process: set after a successful payment.
+let paidOrder = null;
 
 async function runAttempt(opts) {
   if (paidOrder) {
@@ -1222,7 +681,9 @@ async function runAttempt(opts) {
     orderNumber = await getOrderNumber(session.internalId);
     console.log(`Order number: ${orderNumber}`);
     console.log(`Inserting 1 item: ${item.name} x${opts.qty} (nothing else)...`);
-    await insertOrder(buildOrderPayload(item, opts.qty, ctx, session, orderNumber));
+    await insertOrder(
+      buildOrderPayload([{ item, qty: opts.qty }], ctx, session, orderNumber)
+    );
 
     console.log("Paying...");
     await payOrder(session, orderNumber, total);
@@ -1273,12 +734,6 @@ async function runAttempt(opts) {
 
   console.log("\nDone. The bot has stopped and will not place another order.");
   return "ordered";
-}
-
-function isNonRetryable(err) {
-  if (err instanceof FatalError) return true;
-  const status = err?.status;
-  return typeof status === "number" && status >= 400 && status < 500 && status !== 429 && status !== 408;
 }
 
 async function main() {

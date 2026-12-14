@@ -1,13 +1,14 @@
 # FoodPark Bot
 
-A small CLI bot for [FoodParkCC](https://foodparkcc.pages.dev) that logs in, waits for an item to appear on the menu, places an order for exactly that item and quantity, pays, prints the order QR, and stops.
+A small CLI bot for [FoodParkCC](https://foodparkcc.pages.dev) plus a Telegram daemon. It logs in, checks the menu, places orders for exactly the requested products and quantities, and pays. The manual CLI can fetch the order QR; the Telegram daemon only orders and sends text.
 
-No browser, no Playwright, no npm dependencies. One Node.js script.
+No browser, no Playwright, no npm dependencies. Node.js 20.12+ with built-in `fetch`.
 
 ## Requirements
 
 - Node.js **20.12 or newer**
 - A FoodParkCC / Proodle **Login ID** and **PIN**
+- For Telegram: a bot token from [@BotFather](https://t.me/BotFather) and your numeric Telegram user/chat ID
 
 ## Setup
 
@@ -19,6 +20,106 @@ No browser, no Playwright, no npm dependencies. One Node.js script.
 
 `.env` is already git-ignored. Never commit it.
 
+## Telegram daemon
+
+`foodpark-telegram.js` is one long-running process. It polls Telegram with outbound long polling, so there is no webhook and no public port. Keep the laptop online and awake, and start the daemon once.
+
+```bash
+# Add to .env (values shown in .env.example)
+#   TELEGRAM_BOT_TOKEN=123456789:AA...
+#   TELEGRAM_CHAT_ID=123456789
+#   TELEGRAM_ALLOWED_USER_IDS=123456789
+npm run telegram
+# or: node foodpark-telegram.js
+```
+
+Run one daemon only (`state/daemon.lock`). The daemon uses the shared order lock `orders/.lock`, so a manual `node bot.js` run cannot order at the same time.
+
+### Commands
+
+| Command | Behavior |
+|---|---|
+| `/order item 1, item 2 2` | Start a job, or add items/quantities to the running job. Items are comma- or newline-separated; the last token of each segment is the quantity. Quote names if needed: `/order "Combo 2" 1, Idli 2`. |
+| `/status` | Read-only snapshot. If a job is running, shows its state. If idle, does one session/menu/guard check. Never orders. |
+| `/cancel` | Stop at a safe point. Refused while an order or payment is in progress. |
+| `/ping` | Daemon uptime, job phase and order-lock state. |
+| `/help` | Fixed command help. |
+
+`/order` is the authorization; there is no confirmation button and no remote `--force`. Only private chats from the allowlisted chat ID and user ID are accepted. Stale `/order` commands older than 5 minutes are ignored.
+
+### How an order job works
+
+Each round checks only **pending** items every `INTERVAL` seconds (default 10):
+
+1. Fetch the current session menu.
+2. Resolve each pending item; ambiguous, missing, invalid or short-stock items stay pending.
+3. Order all currently available pending items together, with exact quantities, in one order.
+4. Pay once, record the guard state, and send a text confirmation.
+5. Mark those items ordered; keep unavailable items pending.
+6. Sleep, then repeat for the remaining items until all are ordered, the deadline expires, or `/cancel`.
+
+A `/order` sent while the daemon is checking or ordering appends to the same job. A duplicate pending item adds to its quantity. If an item arrives while an order is already in flight, it is queued as a new pending line for the next round; the current order is not modified.
+
+The daemon **never fetches or sends the order QR** and sends text messages only. The manual CLI (`bot.js`) still prints/saves the QR locally.
+
+### Safety limits and recovery
+
+- One daemon, one active job, one order/payment at a time.
+- Caps: `MAX_ITEMS`, `MAX_QTY`, `MAX_PENDING_QTY`, `MAX_TOTAL`, `JOB_MAX_MINUTES`.
+- Wallet balance is checked before reserving an order; insufficient or unavailable balance places nothing.
+- Paid-order guard allows another payment only within the same job; a new job in the same session is blocked.
+- Job state is atomic in `state/job.json`. Before reserving an order the phase is `ordering`; before paying it is `paying`.
+- If the daemon stops during `ordering` or `paying`, startup marks the job `needs_attention` and does not retry. `/status` lists the unresolved items and the order number to check in History, then stop the daemon, remove or clear `state/job.json`, and restart before a new `/order`.
+- Telegram update cursor is saved before a command runs, preventing replay after a crash.
+- Telegram send failures are queued in `state/outbox.json` and retried.
+
+### Run as a user service
+
+```ini
+# ~/.config/systemd/user/foodpark-telegram.service
+[Unit]
+Description=FoodPark Telegram daemon
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/aditya/dev/FoodPark-bot
+ExecStart=/usr/bin/node /home/aditya/dev/FoodPark-bot/foodpark-telegram.js
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now foodpark-telegram
+loginctl enable-linger aditya
+journalctl --user -u foodpark-telegram -f
+```
+
+### Telegram environment variables
+
+| Variable | Meaning |
+|---|---|
+| `TELEGRAM_BOT_TOKEN` | Bot token; keep private |
+| `TELEGRAM_CHAT_ID` | Numeric private chat ID; fail closed if missing |
+| `TELEGRAM_ALLOWED_USER_IDS` | Comma-separated numeric user IDs; fail closed if empty |
+| `INTERVAL` | Retry interval in seconds (default `10`) |
+| `MAX_ITEMS` | Max pending lines in a job (default `8`) |
+| `MAX_QTY` | Max quantity per line (default `10`) |
+| `MAX_PENDING_QTY` | Max total pending quantity (default `20`) |
+| `MAX_TOTAL` | Max total price for one round (default `500`) |
+| `JOB_MAX_MINUTES` | Job deadline in minutes (default `120`) |
+| `TELEGRAM_API_BASE` | Test-only API base override |
+
+Run the mock tests without touching the real API:
+
+```bash
+npm test
+```
+
 ## Behavior
 
 By default the bot **keeps retrying** until the item is available, then continues to checkout:
@@ -29,7 +130,7 @@ By default the bot **keeps retrying** until the item is available, then continue
 - Network / server error -> wait and check again
 - Item found -> show the price, then order (or prompt first)
 
-The order contains **only the item you asked for**, with **only the requested quantity**. The bot never adds other products and never places a bulk order.
+The order contains **only the item(s) you asked for**, with **only the requested quantity**. The bot never adds other products and never places a bulk order.
 
 After a successful payment the bot fetches the order QR from the orders menu, draws it in the terminal, saves it as a PNG under `orders/`, and exits. It does not place a second order.
 
@@ -159,7 +260,7 @@ Sessions are based on IST time: before 11:00 Breakfast, before 15:00 Lunch, befo
 ## Important
 
 - **The payment is real.** FoodParkCC's Pay button calls `OnlineWPayment` with your PIN and debits the Proodle wallet. There is no card gateway, but the balance is still spent. Use `--dry-run` first.
-- **One order only.** After the payment succeeds the bot prints the QR and exits, refuses another order in the same process, and records the paid order in `orders/state.json` so the next run in the same session is blocked unless you pass `--force`.
+- **One order only (manual CLI).** After the payment succeeds the CLI prints the QR and exits, refuses another order in the same process, and records the paid order in `orders/state.json` so the next run in the same session is blocked unless you pass `--force`. The Telegram daemon instead allows multiple payments inside one active job, one per round.
 - **One instance only.** `orders/.lock` prevents two bots from ordering at the same time.
 - **Balance is checked before ordering.** The web bundle has no cancel endpoint, so if the wallet were short the order would be inserted but unpaid. The bot stops before that happens.
 - Use this only with your **own** account.
