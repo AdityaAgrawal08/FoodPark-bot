@@ -7,6 +7,7 @@
     "node": ">=20.12"
   },
   "scripts": {
+    "status": "node bot.js --status",
     "menu": "node bot.js --list",
     "dry": "node bot.js --dry-run",
     "order": "node bot.js --yes"

@@ -1,6 +1,6 @@
 # FoodPark Bot
 
-A small CLI bot for [FoodParkCC](https://foodparkcc.pages.dev) that logs in, finds an item on the menu, places the order, and pays using the same JSON API the website uses.
+A small CLI bot for [FoodParkCC](https://foodparkcc.pages.dev) that logs in, waits for an item to appear on the menu, places an order for exactly that item and quantity, pays, prints the order QR, and stops.
 
 No browser, no Playwright, no npm dependencies. One Node.js script.
 
@@ -12,37 +12,91 @@ No browser, no Playwright, no npm dependencies. One Node.js script.
 ## Setup
 
 ```bash
-# 1. Put your credentials in .env
-#    LOGIN_ID=...
-#    PIN=...
-
-# 2. Nothing to install. Run it.
-node bot.js --list
+# Put your credentials in .env
+#   LOGIN_ID=...
+#   PIN=...
 ```
 
 `.env` is already git-ignored. Never commit it.
 
+## Behavior
+
+By default the bot **keeps retrying** until the item is available, then continues to checkout:
+
+- The menu is not published yet -> wait and check again
+- The item is not on the menu -> wait and check again
+- The item is out of stock -> wait and check again
+- Network / server error -> wait and check again
+- Item found -> show the price, then order (or prompt first)
+
+The order contains **only the item you asked for**, with **only the requested quantity**. The bot never adds other products and never places a bulk order.
+
+After a successful payment the bot fetches the order QR from the orders menu, draws it in the terminal, saves it as a PNG under `orders/`, and exits. It does not place a second order.
+
+It also:
+
+- **Checks the wallet first.** If the balance is below the total, it stops before reserving an order, so it never leaves an unpaid order behind.
+- **Remembers paid orders** in `orders/state.json`. Running again in the same session is refused unless you pass `--force`.
+- **Holds a lock** at `orders/.lock`, so two bot instances cannot place orders at the same time.
+- **Notifies you** — terminal bell, plus optional desktop notification or webhook — when the item appears and when the order is paid.
+
+You can start it before the menu is live and leave it running.
+
+It stops instead of retrying when:
+
+- The Login ID / PIN is wrong (avoid account lockout)
+- The wallet balance is less than the order total
+- An order was already paid in this session (`--force` overrides)
+- The item name matches several products (`--first` picks the first)
+- The order insert or payment fails after the item was found
+- You answer "no" at the confirmation prompt
+
+If `LOGIN_ID` / `PIN` are still placeholders, the bot waits and re-reads `.env` on every check, so you can fill them in while it is running.
+
 ## Usage
 
 ```bash
-# Show today's menu for the current session
-node bot.js --list
-
-# Price and stock check only; no order is placed
-node bot.js "Masala Dosa" --dry-run
-
-# Order with an interactive confirmation
+# Wait for the item, then ask before paying
 node bot.js "Masala Dosa"
 
-# Order two, fully automatic
+# Wait for the item, then order and pay automatically
+node bot.js "Masala Dosa" --yes
+
+# Two of them, fully automatic
 node bot.js "Masala Dosa" --qty 2 --yes
+
+# Check once and exit if it is not available
+node bot.js "Dosa" --once
+
+# Wait, but do not place the order
+node bot.js "Dosa" --dry-run
+
+# Show today's menu for the current session and exit
+node bot.js --list
 
 # Force a session (1 Breakfast, 2 Lunch, 3 Snacks, 4 Dinner)
 node bot.js "Dosa" --session 2 --yes
 
+# Check every 30 seconds instead of every 10
+node bot.js "Dosa" --interval 30 --yes
+
+# Check login, wallet, last order and item availability without ordering
+node bot.js --status "Dosa"
+
+# Order again in a session that already has a paid order
+node bot.js "Dosa" --yes --force
+
+# Extra guard: also block if the last paid order was less than 6 hours ago
+node bot.js "Dosa" --yes --cooldown 360
+
+# Desktop notification (plus the webhook configured in .env)
+node bot.js "Dosa" --yes --notify
+
 # If the name matches more than one item, take the first
 node bot.js "Dosa" --first --yes
 ```
+
+Stop a running loop with `Ctrl+C`.
 
 ### Options
 
@@ -51,9 +105,15 @@ node bot.js "Dosa" --first --yes
 | `-p, --product <name>` | Item to search for (or pass it as the argument) |
 | `-q, --qty <n>` | Quantity, default `1` |
 | `-s, --session <1-4>` | Override the time-based session |
+| `-i, --interval <sec>` | Seconds between checks, default `10` |
+| `--status` | Show login, wallet, session, last paid order and item availability; no order |
+| `-f, --force` | Ignore the saved-order guard for this run |
+| `--cooldown <min>` | Extra guard: block if the last paid order was less than N minutes ago |
+| `--once` | Check once and exit on failure |
 | `--list` | Print the menu and exit |
 | `--first` | Pick the first match instead of stopping on ambiguity |
-| `-d, --dry-run` | Do everything except insert/pay |
+| `-d, --dry-run` | Wait for the item, but do not insert/pay |
+| `-n, --notify` | Desktop notification via `notify-send` |
 | `-y, --yes` | Skip the confirmation prompt |
 | `-h, --help` | Show help |
 
@@ -66,39 +126,62 @@ node bot.js "Dosa" --first --yes
 | `PRODUCT` | Optional default product |
 | `QTY` | Optional default quantity |
 | `SESSION` | Optional default session (1-4) |
+| `INTERVAL` | Optional default retry interval in seconds |
+| `COOLDOWN_MINUTES` | Optional extra cooldown; `0` disables the time-based part (same-session guard still applies) |
 | `AUTO_CONFIRM` | `true` is the same as `--yes` |
+| `NOTIFY` | `true` is the same as `--notify` |
+| `WEBHOOK_URL` | Optional URL that receives JSON notifications |
 | `FOODPARK_API` | Override the API base URL (debugging only) |
 
 ## How it works
 
-The web app is an Expo / React Native Web client over a stateless JSON API. The cart is only local state; the real order is five POSTs:
+The web app is an Expo / React Native Web client over a stateless JSON API. The cart is only local state; the real order is five POSTs plus one GET for the QR:
 
 1. `POST /api/GetOTPChecking` - login, returns the internal student ID
 2. `POST /api/GetOptionMenuItems` - today's menu for a session
 3. `POST /api/GetOrderIdDetails` - reserve an order number
-4. `POST /api/GetOutletListInsert` - insert the items
+4. `POST /api/GetOutletListInsert` - insert the single item with the requested quantity
 5. `POST /api/OnlineWPayment` - pay with the PIN
+6. `GET /api/orderQR?ordno=...` - fetch the paid order's QR (the same call the orders menu makes)
 
-The bot reproduces the same request bodies the website sends.
+The bot reproduces the same request bodies the website sends. Once an order number is reserved, any failure is fatal so the bot cannot insert or pay twice.
 
-Sessions are based on IST time: before 11:00 Breakfast, before 15:00 Lunch, before 18:00 Snacks, otherwise Dinner. Override with `--session`.
+Before reserving an order, the bot checks the wallet balance and stops if it is below the total. After a successful payment it writes `orders/state.json` and keeps `orders/.lock` for the life of the process. A new run for the same date and session is refused unless `--force` is passed; `--cooldown` adds an optional time-based block. The lock is removed on a normal exit or Ctrl+C, and a stale lock from a killed process is detected by PID.
+
+Sessions are based on IST time: before 11:00 Breakfast, before 15:00 Lunch, before 18:00 Snacks, otherwise Dinner. The bot recalculates the session and date on every retry, so a loop that starts before 11:00 switches to Lunch automatically. Override with `--session`.
+
+### Notifications
+
+- A terminal bell rings when the item appears, when the order is paid, and when an order needs attention.
+- `--notify` (or `NOTIFY=true`) sends a desktop notification with `notify-send` if it is installed.
+- `WEBHOOK_URL` sends a JSON POST for `item-found`, `low-balance`, `order-paid` and `order-failed`. The payload contains `event`, `title`, `message` and `timestamp`; it never contains your PIN.
 
 ## Important
 
 - **The payment is real.** FoodParkCC's Pay button calls `OnlineWPayment` with your PIN and debits the Proodle wallet. There is no card gateway, but the balance is still spent. Use `--dry-run` first.
+- **One order only.** After the payment succeeds the bot prints the QR and exits, refuses another order in the same process, and records the paid order in `orders/state.json` so the next run in the same session is blocked unless you pass `--force`.
+- **One instance only.** `orders/.lock` prevents two bots from ordering at the same time.
+- **Balance is checked before ordering.** The web bundle has no cancel endpoint, so if the wallet were short the order would be inserted but unpaid. The bot stops before that happens.
 - Use this only with your **own** account.
+- The menu API needs the internal ID that comes from login, so the bot cannot search without credentials. That is why it waits for `LOGIN_ID` and `PIN`.
 - These endpoints belong to an unofficial third-party client and may change. If a request starts returning `0`, HTML, or a different shape, the site was updated.
 - If the order is inserted but payment fails, the bot prints the order number and tells you to check the History page. Do not blindly re-run it.
-- If the login fails, do not retry in a loop; repeated wrong PIN attempts may lock the account.
+- If the login fails, the bot stops instead of retrying, so a wrong PIN does not cause repeated login attempts.
+- The default is **10 seconds**. Each check is a menu API request, so there is no reason to hammer the server.
+- The QR is drawn with Unicode blocks and ANSI colours, so it works in a normal terminal. The PNG is also saved under `orders/` if you want to scan or print it from an image viewer.
 
 ## Troubleshooting
 
 | Symptom | Likely cause |
 |---|---|
-| `Edit .env and set LOGIN_ID and PIN first.` | Placeholder credentials are still in `.env` |
+| `Waiting for LOGIN_ID and PIN in .env` | Fill in the two lines in `.env`; it will be picked up automatically |
 | `Login rejected: ...` | Wrong Login ID or PIN |
-| `Menu unavailable for this session` | Session has not started, or no menu today |
-| `No item matching ...` | Typo, or the item is not served in this session |
+| `The ... menu is empty` | Session has not started yet; the bot keeps waiting |
+| `No item matching ...` | Typo, or the item is not served in this session; the bot keeps waiting |
 | `Multiple items match ...` | Use a more specific name or `--first` |
-| `Order insert failed after 4 attempts` | Item went out of stock / stall closed |
+| `Order insert failed after 4 attempts` | Item went out of stock / stall closed; the bot stops and will not retry |
 | `Payment not accepted` | Insufficient wallet balance or wrong PIN; check History before retrying |
+| `Wallet balance ... is less than the order total` | Top up the wallet and rerun; nothing was ordered |
+| `Refusing to order: this ... session already has a paid order` | Use `--force`, or wait for the next session |
+| `Another bot instance is already running` | Stop the other bot. If none is running, delete `orders/.lock` |
+| `Could not fetch the order QR` | Payment still succeeded; open History and select the order to view its QR |
