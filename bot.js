@@ -104,7 +104,7 @@ Options:
   -f, --force            Ignore the saved-order guard (same session / cooldown)
       --cooldown <min>   Extra guard: block if the last order was < N min ago
       --once             Check once and exit on failure
-      --list             List in-stock menu items by stock, highest first
+      --list             List in-stock menu items by stock, lowest first
       --first            Take the first match instead of failing on ambiguity
   -d, --dry-run          Do everything except placing/paying
   -n, --notify           Desktop notification via notify-send

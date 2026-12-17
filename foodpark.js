@@ -701,12 +701,12 @@ export function printMenu(items) {
   });
 }
 
-// Read-only --list view: available items only, highest stock first, without
+// Read-only --list view: available items only, lowest stock first, without
 // prices or stall tags. Item description and remaining quantity are retained.
 export function printAvailableMenu(items) {
   const available = items
     .filter((item) => item.stock > 0)
-    .sort((a, b) => b.stock - a.stock);
+    .sort((a, b) => a.stock - b.stock);
 
   available.forEach((item, index) => {
     const bits = [`${String(index + 1).padStart(3)}. ${item.name}`];

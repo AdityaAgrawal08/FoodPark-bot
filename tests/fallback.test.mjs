@@ -227,7 +227,7 @@ try {
     assert.match(result.output, /Multiple items match "Dosa"/);
   }
 
-  // --list shows only in-stock items, sorted by stock descending, with no
+  // --list shows only in-stock items, sorted by stock ascending, with no
   // prices or stall tags.
   {
     const result = await runCli(["--list"], () => [
@@ -246,8 +246,8 @@ try {
     const dLine = outputLines.find((line) => line.includes("Item D"));
     const aLine = outputLines.find((line) => line.includes("Item A"));
     assert.ok(bLine && dLine && aLine, result.output);
-    assert.ok(result.output.indexOf(bLine) < result.output.indexOf(dLine), result.output);
-    assert.ok(result.output.indexOf(dLine) < result.output.indexOf(aLine), result.output);
+    assert.ok(result.output.indexOf(aLine) < result.output.indexOf(dLine), result.output);
+    assert.ok(result.output.indexOf(dLine) < result.output.indexOf(bLine), result.output);
     assert.match(bLine, /\(7 left\)/);
     assert.doesNotMatch(result.output, /Item C/);
     assert.doesNotMatch(result.output, /₹/);
