@@ -504,6 +504,97 @@ export function searchMenu(items, query) {
   );
 }
 
+// Parse a CLI fallback expression such as "Item A | Item B" with an optional
+// comma-separated quantity per alternative. A single quantity applies to all.
+export function parseFallbackOrder(productText, rawQty) {
+  const queries = String(productText ?? "")
+    .split("|")
+    .map((part) => part.trim());
+  if (queries.length === 0 || queries.some((part) => !part)) {
+    throw new FatalError('Each "|" alternative needs an item name.');
+  }
+
+  const qtyText = rawQty === undefined || rawQty === null ? "" : String(rawQty).trim();
+  let quantities;
+  if (!qtyText) {
+    quantities = queries.map(() => 1);
+  } else {
+    const tokens = qtyText.split(",").map((part) => part.trim());
+    if (tokens.some((token) => !token)) {
+      throw new FatalError(`Invalid quantity list "${qtyText}".`);
+    }
+    quantities = tokens.map((token) => {
+      if (!/^\d+$/.test(token)) {
+        throw new FatalError(`Invalid quantity "${token}".`);
+      }
+      const value = Number(token);
+      if (!Number.isSafeInteger(value) || value < 1) {
+        throw new FatalError(`Invalid quantity "${token}".`);
+      }
+      return value;
+    });
+    if (quantities.length === 1 && queries.length > 1) {
+      quantities = queries.map(() => quantities[0]);
+    } else if (quantities.length !== queries.length) {
+      throw new FatalError(
+        `Got ${quantities.length} quantities for ${queries.length} alternatives. ` +
+          "Pass one quantity per alternative, or one quantity for all."
+      );
+    }
+  }
+
+  return queries.map((query, index) => ({ query, qty: quantities[index] }));
+}
+
+// Pick the first ready alternative from a single menu snapshot. Alternatives
+// are never combined; the caller orders only the returned item and quantity.
+export function chooseFallbackItem(menu, alternatives, { first = false } = {}) {
+  const outcomes = [];
+
+  for (const alternative of alternatives) {
+    const matches = searchMenu(menu, alternative.query);
+    if (matches.length === 0) {
+      outcomes.push({ ...alternative, result: "not_found", item: null });
+      continue;
+    }
+    if (matches.length > 1 && !first) {
+      return {
+        selected: null,
+        ambiguous: { ...alternative, matches },
+        outcomes,
+      };
+    }
+
+    const item = matches[0];
+    if (!item.pid || !item.sku || !item.tb) {
+      outcomes.push({ ...alternative, result: "invalid_item", item });
+      continue;
+    }
+    if (!Number.isFinite(item.price) || item.price <= 0) {
+      outcomes.push({ ...alternative, result: "invalid_price", item });
+      continue;
+    }
+    if (item.stock <= 0) {
+      outcomes.push({ ...alternative, result: "out_of_stock", item });
+      continue;
+    }
+    if (item.stock < alternative.qty) {
+      outcomes.push({ ...alternative, result: "stock_short", item });
+      continue;
+    }
+
+    const outcome = { ...alternative, result: "available", item };
+    outcomes.push(outcome);
+    return {
+      selected: { query: alternative.query, qty: alternative.qty, item },
+      ambiguous: null,
+      outcomes,
+    };
+  }
+
+  return { selected: null, ambiguous: null, outcomes };
+}
+
 function normalizeMenuText(value) {
   return String(value ?? "")
     .normalize("NFKD")

@@ -12,6 +12,6 @@
     "dry": "node bot.js --dry-run",
     "order": "node bot.js --yes",
     "telegram": "node foodpark-telegram.js",
-    "test": "node tests/parser.test.mjs && node tests/search.test.mjs && node tests/cli.test.mjs && node tests/telegram.test.mjs"
+    "test": "node tests/parser.test.mjs && node tests/search.test.mjs && node tests/cli.test.mjs && node tests/fallback.test.mjs && node tests/telegram.test.mjs"
   }
 }

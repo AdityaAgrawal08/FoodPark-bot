@@ -199,7 +199,12 @@ node bot.js "Dosa" --yes --notify
 
 # If the name matches more than one item, take the first
 node bot.js "Dosa" --first --yes
+
+# Try fallback choices in priority order, one quantity per item
+node bot.js "Masala Dosa | Idli | Filter Coffee" --qty 1,2,1 --yes
 ```
+
+For fallback choices, quote the whole expression so the shell does not interpret `|` as a pipeline. Each check evaluates the alternatives from left to right against one menu response and orders only the first one whose stock covers its own quantity. If none are ready, it waits the normal interval and starts again from the first choice. It never orders more than one alternative. For example, the command above orders Masala Dosa x1 if available; otherwise Idli x2 if at least 2 are in stock; otherwise Filter Coffee x1; otherwise it waits and retries.
 
 Stop a running loop with `Ctrl+C`.
 
@@ -208,7 +213,7 @@ Stop a running loop with `Ctrl+C`.
 | Option | Meaning |
 |---|---|
 | `-p, --product <name>` | Item to search for (or pass it as the argument) |
-| `-q, --qty <n>` | Quantity, default `1` |
+| `-q, --qty <n>` | Quantity, default `1`. With fallback choices, pass `qty1,qty2,...` for one quantity per choice, or a single quantity for all |
 | `-s, --session <1-4>` | Override the time-based session |
 | `-i, --interval <sec>` | Seconds between checks, default `10` |
 | `--status` | Show login, wallet, session, last paid order and item availability; no order |

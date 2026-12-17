@@ -33,7 +33,8 @@ import {
   resolveContext,
   ensureSession,
   getMenu,
-  searchMenu,
+  parseFallbackOrder,
+  chooseFallbackItem,
   printMenu,
   getBalance,
   readOrderState,
@@ -84,6 +85,9 @@ Usage:
   node bot.js "Masala Dosa"              # wait for it, then ask before paying
   node bot.js "Masala Dosa" --yes        # wait for it, then pay automatically
   node bot.js "Dosa" --qty 2 --yes
+  node bot.js "Masala Dosa | Idli" --qty 1,2 --yes
+                                         # try choices left to right, order one
+                                         # (quote the whole expression)
   node bot.js "Dosa" --once              # single check, then exit
   node bot.js "Dosa" --dry-run           # wait, but do not order
   node bot.js --status "Dosa"            # login/wallet/menu check, no order
@@ -91,7 +95,8 @@ Usage:
 
 Options:
   -p, --product <name>   Item to search for (or pass as argument)
-  -q, --qty <n>          Quantity (default 1)
+  -q, --qty <n>          Quantity (default 1). For fallback choices use
+                         one per item, e.g. --qty 1,2,1, or one for all
   -s, --session <1-4>    Force session: 1 Breakfast, 2 Lunch, 3 Snacks, 4 Dinner
   -i, --interval <sec>   Seconds between checks (default 10)
       --status           Show login, wallet, last order and item status; exit
@@ -477,6 +482,50 @@ async function printOrderQr(orderNumber) {
   }
 }
 
+function describeOutcome(outcome) {
+  switch (outcome.result) {
+    case "not_found":
+      return `"${outcome.query}" is not on the menu`;
+    case "invalid_item":
+      return `"${outcome.item?.name ?? outcome.query}" is missing menu IDs`;
+    case "invalid_price":
+      return `"${outcome.item?.name ?? outcome.query}" has an invalid price`;
+    case "out_of_stock":
+      return `"${outcome.item?.name ?? outcome.query}" is out of stock`;
+    case "stock_short":
+      return `only ${outcome.item?.stock ?? 0} of "${
+        outcome.item?.name ?? outcome.query
+      }" left (asked for ${outcome.qty})`;
+    default:
+      return outcome.result;
+  }
+}
+
+function unavailableMessage(choice, alternatives, menu) {
+  if (alternatives.length === 1) {
+    const outcome = choice.outcomes[0];
+    if (outcome.result === "not_found") {
+      return `No item matching "${outcome.query}" (${menu.length} items on the menu).`;
+    }
+    if (outcome.result === "stock_short") {
+      return `Only ${outcome.item.stock} of "${outcome.item.name}" left (asked for ${outcome.qty}).`;
+    }
+    if (outcome.result === "out_of_stock") {
+      return `"${outcome.item.name}" is out of stock.`;
+    }
+    return "Item is missing menu IDs or price (probably outdated). Will check again.";
+  }
+  const details = choice.outcomes
+    .map((outcome) => `${outcome.query} x${outcome.qty}: ${describeOutcome(outcome)}`)
+    .join("; ");
+  return `No alternative is available (${details}).`;
+}
+
+function printAmbiguous(ambiguous) {
+  console.log(`\nMultiple items match "${ambiguous.query}":`);
+  printMenu(ambiguous.matches);
+}
+
 async function runStatus(opts) {
   const ctx = resolveContext(opts.sessionOverride);
 
@@ -526,25 +575,30 @@ async function runStatus(opts) {
   }
   console.log(`  Menu    : ${menu.length} item(s) available.`);
 
-  if (!opts.productQuery) return "status";
+  if (!opts.alternatives?.length) return "status";
 
-  const matches = searchMenu(menu, opts.productQuery);
-  if (matches.length === 0) {
-    console.log(`  Item    : "${opts.productQuery}" is NOT on the current menu.`);
-    return "status";
-  }
-  if (matches.length > 1) {
-    console.log(`  Item    : ${matches.length} items match "${opts.productQuery}":`);
-    printMenu(matches);
+  const choice = chooseFallbackItem(menu, opts.alternatives, { first: opts.first });
+  if (choice.ambiguous) {
+    printAmbiguous(choice.ambiguous);
     return "status";
   }
 
-  const item = matches[0];
-  const total = round2(item.price * opts.qty);
-  console.log(`  Item    : ${item.name}`);
+  for (const outcome of choice.outcomes) {
+    const detail =
+      outcome.result === "available"
+        ? `available — ${outcome.item.name}`
+        : describeOutcome(outcome);
+    console.log(`  Check   : ${outcome.query} x${outcome.qty} — ${detail}`);
+  }
+  if (!choice.selected) return "status";
+
+  const item = choice.selected.item;
+  const qty = choice.selected.qty;
+  const total = round2(item.price * qty);
+  console.log(`  Item    : ${item.name} x${qty} (selected)`);
   if (item.sub && item.sub !== item.name) console.log(`  Desc    : ${item.sub}`);
   if (item.stall) console.log(`  Stall   : ${item.stall}`);
-  console.log(`  Price   : ${money(item.price)} x${opts.qty} = ${money(total)}`);
+  console.log(`  Price   : ${money(item.price)} x${qty} = ${money(total)}`);
   console.log(`  Stock   : ${item.stock < 999 ? `${item.stock} left` : "available"}`);
   if (balance !== null) {
     const shortfall = round2(total - balance);
@@ -568,8 +622,17 @@ async function runAttempt(opts) {
 
   const ctx = resolveContext(opts.sessionOverride);
 
+  const wanted = opts.alternatives
+    .map((alternative) => `${alternative.query} x${alternative.qty}`)
+    .join(" | ");
+  const wantedText =
+    opts.alternatives.length > 1
+      ? wanted
+      : opts.alternatives.length === 1
+        ? `"${opts.alternatives[0].query}"`
+        : "menu";
   console.log(
-    `\n[${clock()}] ${opts.logTag}: ${SESSION_NAMES[ctx.session]} menu, ${ctx.odt} (${ctx.weekday}), looking for "${opts.productQuery}"...`
+    `\n[${clock()}] ${opts.logTag}: ${SESSION_NAMES[ctx.session]} menu, ${ctx.odt} (${ctx.weekday}), looking for ${wantedText}...`
   );
 
   const session = await ensureSession(opts.loginId, opts.pin);
@@ -596,37 +659,35 @@ async function runAttempt(opts) {
     return "listed";
   }
 
-  const matches = searchMenu(menu, opts.productQuery);
-  if (matches.length === 0) {
-    throw new RetryableError(
-      `No item matching "${opts.productQuery}" (${menu.length} items on the menu).`
-    );
-  }
-  if (matches.length > 1 && !opts.first) {
-    console.log(`\nMultiple items match "${opts.productQuery}":`);
-    printMenu(matches);
+  const choice = chooseFallbackItem(menu, opts.alternatives, { first: opts.first });
+  if (choice.ambiguous) {
+    printAmbiguous(choice.ambiguous);
     throw new FatalError("Be more specific, or pass --first to pick the first match.");
   }
-
-  const item = matches[0];
-  if (!item.pid || !item.sku || !item.tb) {
-    throw new RetryableError(
-      "Item is missing menu IDs (probably outdated). Will check again."
-    );
-  }
-  if (item.stock <= 0) {
-    throw new RetryableError(`"${item.name}" is out of stock.`);
-  }
-  if (opts.qty > item.stock) {
-    throw new RetryableError(`Only ${item.stock} of "${item.name}" left (asked for ${opts.qty}).`);
+  if (!choice.selected) {
+    throw new RetryableError(unavailableMessage(choice, opts.alternatives, menu));
   }
 
-  const total = round2(item.price * opts.qty);
+  for (const skipped of choice.outcomes.slice(0, -1)) {
+    if (opts.alternatives.length > 1) {
+      console.log(
+        `  ${skipped.query} x${skipped.qty} not ready: ${describeOutcome(skipped)}. Trying next choice.`
+      );
+    }
+  }
+
+  const item = choice.selected.item;
+  const qty = choice.selected.qty;
+  if (opts.alternatives.length > 1) {
+    console.log(`  Selected: ${item.name} x${qty} (priority ${choice.outcomes.length}/${opts.alternatives.length}).`);
+  }
+
+  const total = round2(item.price * qty);
   const balance = await getBalance(session.regNo);
 
   console.log("\n=== Order ===");
-  console.log(`Item  : ${item.name} x${opts.qty} @ ${money(item.price)}`);
-  console.log(`Cart  : only this item (quantity ${opts.qty}), nothing else`);
+  console.log(`Item  : ${item.name} x${qty} @ ${money(item.price)}`);
+  console.log(`Cart  : only this item (quantity ${qty}), nothing else`);
   if (item.stall) console.log(`Stall : ${item.stall}`);
   console.log(`Total : ${money(total)}`);
   if (balance !== null) {
@@ -636,7 +697,7 @@ async function runAttempt(opts) {
   notify(
     "item-found",
     `FoodPark: ${item.name} is available`,
-    `${item.name} x${opts.qty} for ${money(total)} is on the menu.`,
+    `${item.name} x${qty} for ${money(total)} is on the menu.`,
     { desktop: opts.notifyDesktop }
   );
 
@@ -680,9 +741,9 @@ async function runAttempt(opts) {
   try {
     orderNumber = await getOrderNumber(session.internalId);
     console.log(`Order number: ${orderNumber}`);
-    console.log(`Inserting 1 item: ${item.name} x${opts.qty} (nothing else)...`);
+    console.log(`Inserting 1 item: ${item.name} x${qty} (nothing else)...`);
     await insertOrder(
-      buildOrderPayload([{ item, qty: opts.qty }], ctx, session, orderNumber)
+      buildOrderPayload([{ item, qty: qty }], ctx, session, orderNumber)
     );
 
     console.log("Paying...");
@@ -699,14 +760,14 @@ async function runAttempt(opts) {
       sessionNo: String(ctx.session),
       session: SESSION_NAMES[ctx.session],
       item: item.name,
-      qty: opts.qty,
+      qty: qty,
       total,
     });
 
     notify(
       "order-paid",
       `FoodPark: order ${orderNumber} paid`,
-      `${item.name} x${opts.qty} for ${money(total)}. Your QR is ready.`,
+      `${item.name} x${qty} for ${money(total)}. Your QR is ready.`,
       { desktop: opts.notifyDesktop }
     );
   } catch (err) {
@@ -759,25 +820,25 @@ async function main() {
     );
   }
 
-  const productQuery = (
+  const productExpression = (
     values.product ||
     positionals.join(" ").trim() ||
     envValue("PRODUCT") ||
     ""
   ).trim();
-  const qty = Number(values.qty ?? envValue("QTY") ?? 1);
+  const rawQty = values.qty ?? envValue("QTY");
+  const alternatives = productExpression
+    ? parseFallbackOrder(productExpression, rawQty)
+    : [];
   const sessionOverride = values.session || envValue("SESSION") || undefined;
   const autoConfirm = values.yes || /^(1|true|yes)$/i.test(envValue("AUTO_CONFIRM") ?? "");
   const notifyDesktop = values.notify || /^(1|true|yes)$/i.test(envValue("NOTIFY") ?? "");
 
-  if (!productQuery && !values.list && !statusMode) {
+  if (!productExpression && !values.list && !statusMode) {
     console.log(HELP);
     throw new FatalError(
       'Tell me what to order, e.g. node bot.js "Masala Dosa".'
     );
-  }
-  if (!Number.isInteger(qty) || qty < 1) {
-    throw new FatalError(`Invalid quantity "${values.qty ?? envValue("QTY")}".`);
   }
 
   if (statusMode) {
@@ -788,8 +849,8 @@ async function main() {
     await runStatus({
       loginId,
       pin,
-      productQuery,
-      qty,
+      alternatives,
+      first: values.first,
       sessionOverride,
       cooldownMinutes,
     });
@@ -842,8 +903,7 @@ async function main() {
       await runAttempt({
         loginId,
         pin,
-        productQuery,
-        qty,
+        alternatives,
         sessionOverride,
         autoConfirm,
         first: values.first,
