@@ -248,9 +248,9 @@ try {
     assert.ok(bLine && dLine && aLine, result.output);
     assert.ok(result.output.indexOf(aLine) < result.output.indexOf(dLine), result.output);
     assert.ok(result.output.indexOf(dLine) < result.output.indexOf(bLine), result.output);
-    assert.equal(aLine.trim(), "Item A (2 left)");
-    assert.equal(dLine.trim(), "Item D (5 left)");
-    assert.equal(bLine.trim(), "Item B (7 left)");
+    assert.equal(aLine.trim(), "1. Item A (2 left)");
+    assert.equal(dLine.trim(), "2. Item D (5 left)");
+    assert.equal(bLine.trim(), "3. Item B (7 left)");
     assert.doesNotMatch(result.output, /Item C/);
     assert.doesNotMatch(result.output, /description/);
     assert.doesNotMatch(result.output, /₹/);

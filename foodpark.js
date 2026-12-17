@@ -702,14 +702,14 @@ export function printMenu(items) {
 }
 
 // Read-only --list view: available items only, lowest stock first. Each line
-// contains just the item name and remaining quantity.
+// contains the numbered item name and remaining quantity.
 export function printAvailableMenu(items) {
   const available = items
     .filter((item) => item.stock > 0)
     .sort((a, b) => a.stock - b.stock);
 
-  available.forEach((item) => {
-    console.log(`${item.name} (${item.stock} left)`);
+  available.forEach((item, index) => {
+    console.log(`${String(index + 1).padStart(3)}. ${item.name} (${item.stock} left)`);
   });
   return available.length;
 }
