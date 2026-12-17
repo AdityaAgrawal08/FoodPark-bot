@@ -227,8 +227,8 @@ try {
     assert.match(result.output, /Multiple items match "Dosa"/);
   }
 
-  // --list shows only in-stock items, sorted by stock ascending, with no
-  // prices or stall tags.
+  // --list shows only in-stock item names and quantities, sorted by stock
+  // ascending, without descriptions, prices, or stall tags.
   {
     const result = await runCli(["--list"], () => [
       { ...menuItem("Item A", 10, 2, "A"), skudes: "DESIR" },
@@ -248,8 +248,11 @@ try {
     assert.ok(bLine && dLine && aLine, result.output);
     assert.ok(result.output.indexOf(aLine) < result.output.indexOf(dLine), result.output);
     assert.ok(result.output.indexOf(dLine) < result.output.indexOf(bLine), result.output);
-    assert.match(bLine, /\(7 left\)/);
+    assert.equal(aLine.trim(), "Item A (2 left)");
+    assert.equal(dLine.trim(), "Item D (5 left)");
+    assert.equal(bLine.trim(), "Item B (7 left)");
     assert.doesNotMatch(result.output, /Item C/);
+    assert.doesNotMatch(result.output, /description/);
     assert.doesNotMatch(result.output, /₹/);
     assert.doesNotMatch(result.output, /\[(DESIR|TAWAZ|GO GRILL)\]/);
   }

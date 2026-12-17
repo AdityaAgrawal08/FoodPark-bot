@@ -701,18 +701,15 @@ export function printMenu(items) {
   });
 }
 
-// Read-only --list view: available items only, lowest stock first, without
-// prices or stall tags. Item description and remaining quantity are retained.
+// Read-only --list view: available items only, lowest stock first. Each line
+// contains just the item name and remaining quantity.
 export function printAvailableMenu(items) {
   const available = items
     .filter((item) => item.stock > 0)
     .sort((a, b) => a.stock - b.stock);
 
-  available.forEach((item, index) => {
-    const bits = [`${String(index + 1).padStart(3)}. ${item.name}`];
-    if (item.sub && item.sub !== item.name) bits.push(`- ${item.sub}`);
-    if (item.stock < 999) bits.push(`(${item.stock} left)`);
-    console.log(bits.join("  "));
+  available.forEach((item) => {
+    console.log(`${item.name} (${item.stock} left)`);
   });
   return available.length;
 }
