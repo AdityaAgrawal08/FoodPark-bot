@@ -227,6 +227,33 @@ try {
     assert.match(result.output, /Multiple items match "Dosa"/);
   }
 
+  // --list shows only in-stock items, sorted by stock descending, with no
+  // prices or stall tags.
+  {
+    const result = await runCli(["--list"], () => [
+      { ...menuItem("Item A", 10, 2, "A"), skudes: "DESIR" },
+      { ...menuItem("Item B", 20, 7, "B"), skudes: "TAWAZ" },
+      { ...menuItem("Item C", 30, 0, "C"), skudes: "DESIR" },
+      { ...menuItem("Item D", 40, 5, "D"), skudes: "GO GRILL" },
+    ]);
+    assert.equal(result.exitCode, 0, result.output);
+    assert.equal(result.calls.orders, 0);
+    assert.equal(result.calls.inserted.length, 0);
+    assert.equal(result.calls.payments.length, 0);
+
+    const outputLines = result.output.split("\n");
+    const bLine = outputLines.find((line) => line.includes("Item B"));
+    const dLine = outputLines.find((line) => line.includes("Item D"));
+    const aLine = outputLines.find((line) => line.includes("Item A"));
+    assert.ok(bLine && dLine && aLine, result.output);
+    assert.ok(result.output.indexOf(bLine) < result.output.indexOf(dLine), result.output);
+    assert.ok(result.output.indexOf(dLine) < result.output.indexOf(aLine), result.output);
+    assert.match(bLine, /\(7 left\)/);
+    assert.doesNotMatch(result.output, /Item C/);
+    assert.doesNotMatch(result.output, /₹/);
+    assert.doesNotMatch(result.output, /\[(DESIR|TAWAZ|GO GRILL)\]/);
+  }
+
   console.log("fallback tests passed");
 } finally {
   server.closeAllConnections?.();

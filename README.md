@@ -220,7 +220,7 @@ Stop a running loop with `Ctrl+C`.
 | `-f, --force` | Ignore the saved-order guard for this run |
 | `--cooldown <min>` | Extra guard: block if the last paid order was less than N minutes ago |
 | `--once` | Check once and exit on failure |
-| `--list` | Print the menu and exit |
+| `--list` | Print in-stock menu items by remaining quantity, highest first, without prices/stall tags, and exit |
 | `--first` | Pick the first match instead of stopping on ambiguity |
 | `-d, --dry-run` | Wait for the item, but do not insert/pay |
 | `-n, --notify` | Desktop notification via `notify-send` |

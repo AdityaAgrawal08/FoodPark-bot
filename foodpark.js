@@ -701,6 +701,22 @@ export function printMenu(items) {
   });
 }
 
+// Read-only --list view: available items only, highest stock first, without
+// prices or stall tags. Item description and remaining quantity are retained.
+export function printAvailableMenu(items) {
+  const available = items
+    .filter((item) => item.stock > 0)
+    .sort((a, b) => b.stock - a.stock);
+
+  available.forEach((item, index) => {
+    const bits = [`${String(index + 1).padStart(3)}. ${item.name}`];
+    if (item.sub && item.sub !== item.name) bits.push(`- ${item.sub}`);
+    if (item.stock < 999) bits.push(`(${item.stock} left)`);
+    console.log(bits.join("  "));
+  });
+  return available.length;
+}
+
 export async function getBalance(regNo) {
   try {
     const data = await api(`/api/getstudWBalinfo?rno=${encodeURIComponent(regNo)}`);
