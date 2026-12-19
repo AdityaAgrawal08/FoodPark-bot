@@ -3,16 +3,16 @@
  * FoodParkCC Telegram daemon.
  *
  * One long-running process: polls Telegram with outbound long polling (no
- * webhook, no public port), keeps one order job, checks only the pending items
- * every INTERVAL seconds, orders the available subset in one payment per
- * round, and replies with text only. It never fetches or sends the order QR.
+ * webhook, no public port), shares the persistent per-account/date/session
+ * queue with the CLI, checks only pending items every INTERVAL seconds, orders
+ * the available subset in queue order with one payment per round, and replies
+ * with text only. It never fetches or sends the order QR.
  *
- * /order while a job is running appends to the same job.
+ * /order while a queue is running appends to the same queue.
  */
 
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolve as resolvePath, join, dirname } from "node:path";
-import { randomBytes } from "node:crypto";
 import {
   readFileSync,
   mkdirSync,
@@ -39,6 +39,8 @@ import {
   getBalance,
   readOrderState,
   writeOrderState,
+  writeUnresolvedOrder,
+  unresolvedDetails,
   evaluateGuard,
   acquireLock,
   releaseLock,
@@ -50,22 +52,22 @@ import {
   payOrder,
   isNonRetryable,
 } from "./foodpark.js";
+import {
+  appendQueueRequest,
+  createQueue,
+  performOneTimeReset,
+  queuePathFor,
+  readQueueFile,
+  updateQueueFile,
+} from "./session-queue.js";
 
 const STARTED_AT = Date.now();
-const JOB_VERSION = 1;
-const TERMINAL_STATUSES = new Set([
-  "completed",
-  "cancelled",
-  "expired",
-  "failed",
-  "blocked",
-  "needs_attention",
-]);
 
 const NOTICE_TEXT = {
   credentials_missing: "Set LOGIN_ID and PIN in .env; the job was stopped.",
   login_failed: "Login failed. Check LOGIN_ID/PIN in .env; the job was stopped.",
-  guard_blocked: "This session already has a paid order. Nothing was ordered.",
+  guard_blocked: "The order guard blocked this job (cooldown or unresolved order). Nothing was ordered.",
+  unresolved_order: "A previous order is unresolved. Check History, then run node bot.js --clear-unresolved from a terminal.",
   menu_unavailable: "The menu is unavailable; still waiting.",
   menu_empty: "The menu is empty (the session may not have started); still waiting.",
   wallet_unavailable: "The wallet balance could not be checked; nothing was ordered.",
@@ -175,7 +177,6 @@ const CFG = loadConfig();
 const STATE_DIR = process.env.FOODPARK_STATE_DIR
   ? resolvePath(process.env.FOODPARK_STATE_DIR)
   : fileURLToPath(new URL("./state/", import.meta.url));
-const JOB_PATH = join(STATE_DIR, "job.json");
 const TELEGRAM_STATE_PATH = join(STATE_DIR, "telegram.json");
 const OUTBOX_PATH = join(STATE_DIR, "outbox.json");
 const DAEMON_LOCK_PATH = join(STATE_DIR, "daemon.lock");
@@ -293,6 +294,7 @@ function acquireDaemonLock() {
 // ---------------------------------------------------------------------------
 
 let jobCache = null;
+let jobPath = null;
 let keyLock = Promise.resolve();
 
 function withJobLock(fn) {
@@ -304,80 +306,47 @@ function withJobLock(fn) {
   return run;
 }
 
-function validateJob(job) {
-  if (!job || typeof job !== "object" || Array.isArray(job)) {
-    throw new FatalError("state/job.json is not a job object.");
-  }
-  if (typeof job.jobId !== "string" || !job.jobId) {
-    throw new FatalError("state/job.json has no jobId.");
-  }
-  if (job.status !== "running" && !TERMINAL_STATUSES.has(job.status)) {
-    throw new FatalError(`state/job.json has an unknown status "${job.status}".`);
-  }
-  if (!["checking", "ordering", "paying"].includes(job.phase)) {
-    throw new FatalError(`state/job.json has an unknown phase "${job.phase}".`);
-  }
-  if (!Array.isArray(job.items)) {
-    throw new FatalError("state/job.json has no items array.");
-  }
-  const seen = new Set();
-  for (const item of job.items) {
-    if (!Number.isInteger(item.lineId) || seen.has(item.lineId)) {
-      throw new FatalError("state/job.json has invalid line IDs.");
-    }
-    seen.add(item.lineId);
-    if (typeof item.query !== "string" || !item.query.trim()) {
-      throw new FatalError("state/job.json has an empty item query.");
-    }
-    if (typeof item.key !== "string" || !item.key) {
-      throw new FatalError("state/job.json has an item without a key.");
-    }
-    if (!Number.isInteger(item.qty) || item.qty < 1 || item.qty > 1000) {
-      throw new FatalError("state/job.json has an invalid quantity.");
-    }
-    if (!["pending", "in_flight", "ordered", "needs_choice"].includes(item.status)) {
-      throw new FatalError("state/job.json has an invalid item status.");
-    }
-    if (item.status === "needs_choice" && !Array.isArray(item.choices)) {
-      item.choices = [];
-    }
-    if (
-      item.selectedName !== undefined &&
-      item.selectedName !== null &&
-      (typeof item.selectedName !== "string" || !item.selectedName.trim())
-    ) {
-      throw new FatalError("state/job.json has an invalid selected item name.");
-    }
-    if (
-      item.selectedProductId !== undefined &&
-      item.selectedProductId !== null &&
-      typeof item.selectedProductId !== "string"
-    ) {
-      throw new FatalError("state/job.json has an invalid selected product ID.");
-    }
-  }
-  if (!Number.isFinite(Date.parse(job.deadline))) {
-    throw new FatalError("state/job.json has an invalid deadline.");
-  }
-  if (job.status === "running" && !Number.isInteger(job.intervalSec)) {
-    throw new FatalError("state/job.json has no interval.");
-  }
-  if (!Array.isArray(job.payments)) job.payments = [];
-  if (!Array.isArray(job.notifiedNotices)) job.notifiedNotices = [];
-  if (typeof job.cancelRequested !== "boolean") job.cancelRequested = false;
-  return job;
+function currentQueueIdentity() {
+  const ctx = resolveContext();
+  const creds = getCredentials();
+  const loginId = creds.loginId || "";
+  return { ctx, loginId, path: queuePathFor(ctx, loginId) };
 }
 
 function loadJob() {
-  const job = readJsonFile(JOB_PATH, null);
-  jobCache = job ? validateJob(job) : null;
+  const { path } = currentQueueIdentity();
+  jobPath = path;
+  jobCache = readQueueFile(path);
   return jobCache;
 }
 
-function saveJob(job) {
-  job.updatedAt = new Date().toISOString();
-  writeJsonAtomic(JOB_PATH, job);
-  jobCache = job;
+function refreshJob() {
+  const { path } = currentQueueIdentity();
+  if (path !== jobPath) {
+    jobPath = path;
+    jobCache = readQueueFile(path);
+    return jobCache;
+  }
+  const latest = readQueueFile(path);
+  jobCache = latest;
+  return latest;
+}
+
+function newJob(ctx, loginId, lines, raw = "") {
+  const queue = createQueue(ctx, loginId, {
+    maxMinutes: CFG.jobMaxMinutes,
+    intervalSec: CFG.intervalSec,
+  });
+  appendQueueRequest(queue, lines, {
+    raw,
+    source: "telegram",
+    autoConfirm: true,
+    first: false,
+    ctx,
+    maxMinutes: CFG.jobMaxMinutes,
+    intervalSec: CFG.intervalSec,
+  });
+  return queue;
 }
 
 function activePendingItems(job) {
@@ -442,50 +411,6 @@ function formatPending(job) {
 function formatActivePending(job) {
   const active = activePendingItems(job);
   return active.length ? formatItemList(active) : "none";
-}
-
-function newJob(lines) {
-  const now = new Date();
-  const stamp = now
-    .toLocaleString("en-CA", {
-      timeZone: "Asia/Kolkata",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    })
-    .replace(/[^0-9]/g, "");
-  const job = {
-    version: JOB_VERSION,
-    jobId: `${stamp}-${randomBytes(3).toString("hex")}`,
-    status: "running",
-    phase: "checking",
-    createdAt: now.toISOString(),
-    updatedAt: now.toISOString(),
-    deadline: new Date(
-      now.getTime() + CFG.jobMaxMinutes * 60_000
-    ).toISOString(),
-    intervalSec: CFG.intervalSec,
-    items: lines.map((line, index) => ({
-      lineId: index + 1,
-      query: line.query,
-      key: line.key,
-      qty: line.qty,
-      status: "pending",
-      lastCheck: null,
-    })),
-    payments: [],
-    lastNotice: null,
-    lastNoticeAt: null,
-    notifiedNotices: [],
-    lastRoundAt: null,
-    cancelRequested: false,
-    currentOrderNumber: null,
-    needsAttentionOrderNumber: null,
-  };
-  return job;
 }
 
 // ---------------------------------------------------------------------------
@@ -764,13 +689,20 @@ function writeTelegramState(lastUpdateId) {
 
 async function transitionJob(jobId, updater) {
   return withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.jobId !== jobId || job.status !== "running") {
-      return { changed: false, status: job?.status ?? null };
-    }
-    const result = updater(job) ?? {};
-    if (result.save !== false) saveJob(job);
-    return { changed: true, ...result, status: job.status };
+    if (!jobPath) return { changed: false, status: null };
+    const result = await updateQueueFile(jobPath, async (job) => {
+      if (!job || job.jobId !== jobId || job.status !== "running") {
+        return { changed: false, status: job?.status ?? null };
+      }
+      const outcome = updater(job) ?? {};
+      if (outcome.save === false) {
+        return { changed: true, ...outcome, status: job.status };
+      }
+      job.updatedAt = new Date().toISOString();
+      return { changed: true, ...outcome, status: job.status, queue: job };
+    });
+    if (result.queue) jobCache = result.queue;
+    return result;
   });
 }
 
@@ -782,29 +714,32 @@ async function finishJob(jobId, status, notice, extra = {}) {
     job.lastNotice = notice;
     job.lastNoticeAt = new Date().toISOString();
     Object.assign(job, extra);
-    releaseLock();
     return {};
   });
 }
 
 async function recordNotice(jobId, key, text, extra = {}) {
   return withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.jobId !== jobId || job.status !== "running") {
-      return { message: null };
-    }
-    job.lastNotice = key;
-    job.lastNoticeAt = new Date().toISOString();
-    job.lastRoundAt = new Date().toISOString();
-    Object.assign(job, extra);
-    let message = null;
-    if (text && !job.notifiedNotices.includes(key)) {
-      job.notifiedNotices.push(key);
-      if (job.notifiedNotices.length > 20) job.notifiedNotices.shift();
-      message = text;
-    }
-    saveJob(job);
-    return { message };
+    if (!jobPath) return { message: null };
+    const result = await updateQueueFile(jobPath, async (job) => {
+      if (!job || job.jobId !== jobId || job.status !== "running") {
+        return { message: null };
+      }
+      job.lastNotice = key;
+      job.lastNoticeAt = new Date().toISOString();
+      job.lastRoundAt = new Date().toISOString();
+      Object.assign(job, extra);
+      let message = null;
+      if (text && !job.notifiedNotices.includes(key)) {
+        job.notifiedNotices.push(key);
+        if (job.notifiedNotices.length > 20) job.notifiedNotices.shift();
+        message = text;
+      }
+      job.updatedAt = new Date().toISOString();
+      return { message, queue: job };
+    });
+    if (result.queue) jobCache = result.queue;
+    return { message: result.message };
   });
 }
 
@@ -881,67 +816,85 @@ function buildChecks(resolved, at) {
 }
 
 async function saveChecks(jobId, checks) {
-  await transitionJob(jobId, (job) => {
-    for (const item of job.items) {
-      if (checks.has(item.lineId)) item.lastCheck = checks.get(item.lineId);
-    }
-    job.lastRoundAt = new Date().toISOString();
+  return withJobLock(async () => {
+    if (!jobPath) return;
+    const result = await updateQueueFile(jobPath, async (job) => {
+      if (!job || job.jobId !== jobId || job.status !== "running") return {};
+      for (const item of job.items) {
+        if (
+          item.status === "pending" &&
+          checks.has(item.lineId)
+        ) {
+          item.lastCheck = checks.get(item.lineId);
+        }
+      }
+      job.lastRoundAt = new Date().toISOString();
+      job.updatedAt = new Date().toISOString();
+      return { queue: job };
+    });
+    if (result.queue) jobCache = result.queue;
   });
 }
 
 async function markNeedsChoice(jobId, rows) {
   return withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.jobId !== jobId || job.status !== "running") return [];
+    if (!jobPath) return [];
+    const result = await updateQueueFile(jobPath, async (job) => {
+      if (!job || job.jobId !== jobId || job.status !== "running") {
+        return { messages: [] };
+      }
 
-    const changed = [];
-    for (const row of rows) {
-      const item = job.items.find((entry) => entry.lineId === row.line.lineId);
-      if (!item || item.status !== "pending") continue;
-      const choices = (row.matches ?? []).slice(0, 10).map((match) => ({
-        name: match.name,
-        price: match.price,
-        stock: match.stock,
-        productId: productIdentity(match),
-      }));
-      if (!choices.length) continue;
+      const changed = [];
+      for (const row of rows) {
+        const item = job.items.find((entry) => entry.lineId === row.line.lineId);
+        if (!item || item.status !== "pending") continue;
+        const choices = (row.matches ?? []).slice(0, 10).map((match) => ({
+          name: match.name,
+          price: match.price,
+          stock: match.stock,
+          productId: productIdentity(match),
+        }));
+        if (!choices.length) continue;
 
-      const totalMatches = row.matchCount ?? choices.length;
-      item.status = "needs_choice";
-      item.choices = choices;
-      item.lastCheck = {
-        at: new Date().toISOString(),
-        result: "ambiguous",
-        checkedQty: item.qty,
-        matchedName: null,
-        price: null,
-        stock: null,
-        matchCount: totalMatches,
-      };
-      changed.push({ item, totalMatches });
-    }
+        const totalMatches = row.matchCount ?? choices.length;
+        item.status = "needs_choice";
+        item.choices = choices;
+        item.lastCheck = {
+          at: new Date().toISOString(),
+          result: "ambiguous",
+          checkedQty: item.qty,
+          matchedName: null,
+          price: null,
+          stock: null,
+          matchCount: totalMatches,
+        };
+        changed.push({ item, totalMatches });
+      }
 
-    if (!changed.length) return [];
+      if (!changed.length) return { messages: [], queue: null };
 
-    const waitingCount = needsChoiceItems(job).length;
-    const messages = changed.map(({ item, totalMatches }) => {
-      const lines = [
-        `"${item.query}" matches ${totalMatches} item(s)` +
-          `${totalMatches > item.choices.length ? ` (showing ${item.choices.length})` : ""}:`,
-      ];
-      item.choices.forEach((choice, index) => {
-        lines.push(formatChoiceOption(choice, index));
+      const waitingCount = needsChoiceItems(job).length;
+      const messages = changed.map(({ item, totalMatches }) => {
+        const lines = [
+          `"${item.query}" matches ${totalMatches} item(s)` +
+            `${totalMatches > item.choices.length ? ` (showing ${item.choices.length})` : ""}:`,
+        ];
+        item.choices.forEach((choice, index) => {
+          lines.push(formatChoiceOption(choice, index));
+        });
+        lines.push(
+          waitingCount > 1
+            ? `Reply /choose ${item.lineId} <number> for this item.`
+            : "Reply /choose <number> to select one."
+        );
+        return lines.join("\n");
       });
-      lines.push(
-        waitingCount > 1
-          ? `Reply /choose ${item.lineId} <number> for this item.`
-          : "Reply /choose <number> to select one."
-      );
-      return lines.join("\n");
-    });
 
-    saveJob(job);
-    return messages;
+      job.updatedAt = new Date().toISOString();
+      return { messages, queue: job };
+    });
+    if (result.queue) jobCache = result.queue;
+    return result.messages ?? [];
   });
 }
 
@@ -989,67 +942,86 @@ function groupAvailable(resolved, checks) {
 
 async function commitOrder(jobId, candidates) {
   return withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.jobId !== jobId || job.status !== "running") {
-      return { ok: false, reason: "not_running" };
-    }
-    if (job.phase !== "checking") return { ok: false, reason: "not_checking" };
-    if (job.cancelRequested) return { ok: false, reason: "cancel" };
-    if (Date.now() >= Date.parse(job.deadline)) {
-      return { ok: false, reason: "deadline" };
-    }
+    if (!jobPath) return { ok: false, reason: "not_running" };
+    const result = await updateQueueFile(jobPath, async (job) => {
+      if (!job || job.jobId !== jobId || job.status !== "running") {
+        return { ok: false, reason: "not_running" };
+      }
+      if (job.phase !== "checking") return { ok: false, reason: "not_checking" };
+      if (job.cancelRequested) return { ok: false, reason: "cancel" };
+      if (Date.now() >= Date.parse(job.deadline)) {
+        return { ok: false, reason: "deadline" };
+      }
 
-    const selected = [];
-    for (const candidate of candidates) {
-      let unchanged = true;
-      for (const [lineId, qty] of candidate.snapshotQty) {
-        const item = job.items.find((entry) => entry.lineId === lineId);
-        if (!item || item.status !== "pending" || item.qty !== qty) {
-          unchanged = false;
-          break;
+      const selected = [];
+      for (const candidate of candidates) {
+        let unchanged = true;
+        for (const [lineId, qty] of candidate.snapshotQty) {
+          const item = job.items.find((entry) => entry.lineId === lineId);
+          if (!item || item.status !== "pending" || item.qty !== qty) {
+            unchanged = false;
+            break;
+          }
+        }
+        if (!unchanged) return { ok: false, reason: "changed" };
+        selected.push(candidate);
+      }
+
+      const total = round2(
+        selected.reduce(
+          (sum, candidate) => sum + candidate.item.price * candidate.qty,
+          0
+        )
+      );
+      if (total > CFG.maxTotal) {
+        return { ok: false, reason: "price_cap", total };
+      }
+
+      for (const candidate of selected) {
+        for (const lineId of candidate.lineIds) {
+          const item = job.items.find((entry) => entry.lineId === lineId);
+          item.status = "in_flight";
         }
       }
-      if (!unchanged) return { ok: false, reason: "changed" };
-      selected.push(candidate);
-    }
-
-    const total = round2(
-      selected.reduce((sum, candidate) => sum + candidate.item.price * candidate.qty, 0)
-    );
-    if (total > CFG.maxTotal) {
-      return { ok: false, reason: "price_cap", total };
-    }
-
-    for (const candidate of selected) {
-      for (const lineId of candidate.lineIds) {
-        const item = job.items.find((entry) => entry.lineId === lineId);
-        item.status = "in_flight";
-      }
-    }
-    job.phase = "ordering";
-    job.currentOrderNumber = null;
-    saveJob(job);
-    return { ok: true, total, candidates: selected };
+      job.phase = "ordering";
+      job.currentOrderNumber = null;
+      job.updatedAt = new Date().toISOString();
+      return { ok: true, total, candidates: selected, queue: job };
+    });
+    if (result.queue) jobCache = result.queue;
+    return result;
   });
 }
 
 async function recordOrderNumber(jobId, orderNumber) {
   return withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.jobId !== jobId || job.status !== "running") return false;
-    job.currentOrderNumber = orderNumber;
-    saveJob(job);
-    return true;
+    if (!jobPath) return false;
+    const result = await updateQueueFile(jobPath, async (job) => {
+      if (!job || job.jobId !== jobId || job.status !== "running") {
+        return { ok: false };
+      }
+      job.currentOrderNumber = orderNumber;
+      job.updatedAt = new Date().toISOString();
+      return { ok: true, queue: job };
+    });
+    if (result.queue) jobCache = result.queue;
+    return result.ok ?? false;
   });
 }
 
 async function markPaying(jobId) {
   return withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.jobId !== jobId || job.status !== "running") return false;
-    job.phase = "paying";
-    saveJob(job);
-    return true;
+    if (!jobPath) return false;
+    const result = await updateQueueFile(jobPath, async (job) => {
+      if (!job || job.jobId !== jobId || job.status !== "running") {
+        return { ok: false };
+      }
+      job.phase = "paying";
+      job.updatedAt = new Date().toISOString();
+      return { ok: true, queue: job };
+    });
+    if (result.queue) jobCache = result.queue;
+    return result.ok ?? false;
   });
 }
 
@@ -1062,73 +1034,86 @@ async function releaseOrderItems(jobId, notice) {
     job.currentOrderNumber = null;
     job.lastNotice = notice;
     job.lastNoticeAt = new Date().toISOString();
+    return {};
   });
 }
 
-async function markPaid(jobId, orderNumber, candidates, total, ctx, session) {
+async function markPaid(jobId, orderNumber, candidates, total) {
   return withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.jobId !== jobId || job.status !== "running") {
+    if (!jobPath) {
       return { updated: false, remaining: 0, pending: "unknown" };
     }
-
-    const lineIds = candidates.flatMap((candidate) => candidate.lineIds);
-    const paidAt = new Date().toISOString();
-    for (const item of job.items) {
-      if (lineIds.includes(item.lineId)) {
-        item.status = "ordered";
-        item.orderNumber = orderNumber;
-        item.orderedAt = paidAt;
+    const result = await updateQueueFile(jobPath, async (job) => {
+      if (!job || job.jobId !== jobId || job.status !== "running") {
+        return { updated: false, remaining: 0, pending: "unknown" };
       }
-    }
 
-    const items = candidates.map((candidate) => ({
-      name: candidate.item.name,
-      qty: candidate.qty,
-      price: candidate.item.price,
-      lineIds: candidate.lineIds,
-    }));
-    job.payments.push({ orderNumber, items, total, paidAt });
-    job.phase = "checking";
-    job.currentOrderNumber = null;
-    job.lastNotice = null;
-    job.lastNoticeAt = null;
-    job.notifiedNotices = [];
-    job.lastRoundAt = paidAt;
+      const lineIds = candidates.flatMap((candidate) => candidate.lineIds);
+      const paidAt = new Date().toISOString();
+      for (const item of job.items) {
+        if (lineIds.includes(item.lineId)) {
+          item.status = "ordered";
+          item.orderNumber = orderNumber;
+          item.orderedAt = paidAt;
+        }
+      }
 
-    const remaining = activePendingItems(job).length;
-    const waiting = needsChoiceItems(job);
-    if (remaining === 0) {
-      job.status = "completed";
-      releaseLock();
-    }
-    saveJob(job);
+      const items = candidates.map((candidate) => ({
+        name: candidate.item.name,
+        qty: candidate.qty,
+        price: candidate.item.price,
+        lineIds: candidate.lineIds,
+      }));
+      job.payments.push({ orderNumber, items, total, paidAt });
+      job.phase = "checking";
+      job.currentOrderNumber = null;
+      job.lastNotice = null;
+      job.lastNoticeAt = null;
+      job.notifiedNotices = [];
+      job.lastRoundAt = paidAt;
 
-    return {
-      updated: true,
-      remaining,
-      pending: formatPending(job),
-      waiting: waiting.length,
-      waitingItems: formatItemList(waiting),
-      items,
-      completed: remaining === 0,
-    };
+      const remaining = activePendingItems(job).length;
+      const waiting = needsChoiceItems(job);
+      if (remaining === 0) {
+        job.status = "completed";
+      }
+      job.updatedAt = new Date().toISOString();
+
+      return {
+        updated: true,
+        remaining,
+        pending: formatPending(job),
+        waiting: waiting.length,
+        waitingItems: formatItemList(waiting),
+        items,
+        completed: remaining === 0,
+        queue: job,
+      };
+    });
+    if (result.queue) jobCache = result.queue;
+    return result;
   });
 }
 
 async function markNeedsAttention(jobId, orderNumber, notice) {
   return withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.jobId !== jobId || job.status !== "running") return false;
-    job.status = "needs_attention";
-    job.phase = "checking";
-    job.cancelRequested = false;
-    job.lastNotice = notice;
-    job.lastNoticeAt = new Date().toISOString();
-    job.needsAttentionOrderNumber = orderNumber ?? job.currentOrderNumber ?? null;
-    releaseLock();
-    saveJob(job);
-    return true;
+    if (!jobPath) return false;
+    const result = await updateQueueFile(jobPath, async (job) => {
+      if (!job || job.jobId !== jobId || job.status !== "running") {
+        return { ok: false };
+      }
+      job.status = "needs_attention";
+      job.phase = "checking";
+      job.cancelRequested = false;
+      job.lastNotice = notice;
+      job.lastNoticeAt = new Date().toISOString();
+      job.needsAttentionOrderNumber =
+        orderNumber ?? job.currentOrderNumber ?? null;
+      job.updatedAt = new Date().toISOString();
+      return { ok: true, queue: job };
+    });
+    if (result.queue) jobCache = result.queue;
+    return result.ok ?? false;
   });
 }
 
@@ -1169,106 +1154,158 @@ function waitFrom(startedAt, intervalSec) {
   return Math.max(0, intervalSec * 1000 - (Date.now() - startedAt));
 }
 
+function candidateKey(candidates) {
+  return candidates
+    .map((candidate) =>
+      [
+        productIdentity(candidate.item),
+        candidate.item.price,
+        candidate.qty,
+        [...candidate.lineIds].sort((a, b) => a - b).join(","),
+      ].join(":")
+    )
+    .sort()
+    .join("|");
+}
+
 async function engineIteration() {
   const startedAt = Date.now();
+
   const snap = await withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.status !== "running") return { idle: true };
-
-    if (Date.parse(job.deadline) <= Date.now()) {
-      job.status = "expired";
-      job.phase = "checking";
-      job.cancelRequested = false;
-      job.lastNotice = "deadline_reached";
-      job.lastNoticeAt = new Date().toISOString();
-      releaseLock();
-      saveJob(job);
-      return {
-        messages: ["Job expired before all items were ordered. Pending items were not ordered."],
-      };
+    let path;
+    try {
+      ({ path } = currentQueueIdentity());
+      jobPath = path;
+    } catch (err) {
+      log(`Queue path error: ${err.message}`);
+      return { waitMs: CFG.intervalSec * 1000 };
     }
 
-    if (job.cancelRequested) {
-      job.status = "cancelled";
-      job.phase = "checking";
-      job.cancelRequested = false;
-      job.lastNotice = "cancelled";
-      job.lastNoticeAt = new Date().toISOString();
-      releaseLock();
-      saveJob(job);
-      return {
-        messages: [
-          `Job cancelled. Pending items were not ordered: ${formatActivePending(job)}.`,
-        ],
-      };
-    }
+    try {
+      return await updateQueueFile(path, async (job) => {
+        if (!job) {
+          jobCache = null;
+          return { idle: true };
+        }
+        jobCache = job;
+        if (job.status !== "running") return { idle: true };
+        const nowIso = new Date().toISOString();
 
-    if (job.phase !== "checking") {
-      // A persisted ordering/paying phase must never be retried.
-      job.status = "needs_attention";
-      job.phase = "checking";
-      job.needsAttentionOrderNumber = job.currentOrderNumber ?? null;
-      job.lastNotice = "interrupted";
-      job.lastNoticeAt = new Date().toISOString();
-      releaseLock();
-      saveJob(job);
-      return {
-        messages: [
-          job.needsAttentionOrderNumber
-            ? `Order ${job.needsAttentionOrderNumber} may exist but did not finish. Check History; the bot will not retry.`
-            : "An order attempt was interrupted before an order number was recorded. Check History; the bot will not retry.",
-        ],
-      };
-    }
+        if (Date.parse(job.deadline) <= Date.now()) {
+          job.status = "expired";
+          job.phase = "checking";
+          job.cancelRequested = false;
+          job.lastNotice = "deadline_reached";
+          job.lastNoticeAt = nowIso;
+          job.updatedAt = nowIso;
+          return {
+            messages: [
+              "Job expired before all items were ordered. Pending items were not ordered.",
+            ],
+            queue: job,
+          };
+        }
 
-    if (!isOrderLockHeld()) {
-      try {
-        acquireLock();
-      } catch (err) {
-        log(`Order lock not available: ${err.message}`);
-        job.status = "blocked";
-        job.phase = "checking";
-        job.lastNotice = "external_bot_running";
-        job.lastNoticeAt = new Date().toISOString();
-        saveJob(job);
+        if (job.cancelRequested) {
+          const activeText = formatActivePending(job);
+          job.status = "cancelled";
+          job.phase = "checking";
+          job.cancelRequested = false;
+          job.lastNotice = "cancelled";
+          job.lastNoticeAt = nowIso;
+          job.updatedAt = nowIso;
+          return {
+            messages: [
+              `Job cancelled. Pending items were not ordered: ${activeText}.`,
+            ],
+            queue: job,
+          };
+        }
+
+        if (job.phase !== "checking") {
+          // A persisted ordering/paying phase must never be retried.
+          const orderNumber =
+            job.needsAttentionOrderNumber ?? job.currentOrderNumber ?? null;
+          job.status = "needs_attention";
+          job.phase = "checking";
+          job.cancelRequested = false;
+          job.needsAttentionOrderNumber = orderNumber;
+          job.lastNotice = "interrupted";
+          job.lastNoticeAt = nowIso;
+          job.updatedAt = nowIso;
+          try {
+            const items = job.items
+              .filter((item) => item.status === "in_flight")
+              .map((item) => ({
+                name: item.query,
+                qty: item.qty,
+                price: null,
+              }));
+            writeUnresolvedOrder({
+              loginId: job.loginId || "",
+              orderNumber: orderNumber ?? "unknown",
+              startedAt: job.updatedAt,
+              date: job.date,
+              sessionNo: job.sessionNo,
+              session: job.session,
+              item: items.map((item) => `${item.name} x${item.qty}`).join(", "),
+              qty: items.reduce((sum, item) => sum + item.qty, 0),
+              total: 0,
+              items,
+            });
+          } catch (err) {
+            log(`Could not persist unresolved marker: ${err.message}`);
+          }
+          return {
+            messages: [
+              orderNumber
+                ? `Order ${orderNumber} may exist but did not finish. Check History; the bot will not retry.`
+                : "An order attempt was interrupted before an order number was recorded. Check History; the bot will not retry.",
+            ],
+            queue: job,
+          };
+        }
+
+        const pending = pendingItems(job);
+        if (pending.length === 0) {
+          if (needsChoiceItems(job).length > 0) {
+            return {
+              waitOnly: true,
+              waitMs: Math.max(0, Date.parse(job.deadline) - Date.now()),
+            };
+          }
+          job.status = "completed";
+          job.phase = "checking";
+          job.updatedAt = nowIso;
+          return {
+            messages: ["Job complete: all items were ordered."],
+            queue: job,
+          };
+        }
+
         return {
-          messages: ["Another bot process is running. This job is blocked; nothing was ordered."],
+          jobId: job.jobId,
+          intervalSec: job.intervalSec,
+          pending: pending.map((item) => ({
+            lineId: item.lineId,
+            query: item.query,
+            key: item.key,
+            qty: item.qty,
+            selectedName: item.selectedName ?? null,
+            selectedProductId: item.selectedProductId ?? null,
+            first: Boolean(item.first),
+          })),
+          deadline: job.deadline,
         };
-      }
+      });
+    } catch (err) {
+      log(`Queue read error: ${err.message}`);
+      return { waitMs: CFG.intervalSec * 1000 };
     }
-
-    const pending = pendingItems(job);
-    if (pending.length === 0) {
-      if (needsChoiceItems(job).length > 0) {
-        return {
-          waitOnly: true,
-          waitMs: Math.max(0, Date.parse(job.deadline) - Date.now()),
-        };
-      }
-      job.status = "completed";
-      job.phase = "checking";
-      releaseLock();
-      saveJob(job);
-      return { messages: ["Job complete: all items were ordered."] };
-    }
-
-    return {
-      jobId: job.jobId,
-      intervalSec: job.intervalSec,
-      pending: pending.map((item) => ({
-        lineId: item.lineId,
-        query: item.query,
-        key: item.key,
-        qty: item.qty,
-        selectedName: item.selectedName ?? null,
-        selectedProductId: item.selectedProductId ?? null,
-      })),
-      deadline: job.deadline,
-    };
   });
 
   if (snap.idle) return { idle: true, waitMs: null };
-  if (snap.waitOnly) return { waitMs: snap.waitMs };
+  if (snap.waitMs !== undefined) return snap;
   if (snap.messages) return { messages: snap.messages, waitMs: 0 };
 
   const jobId = snap.jobId;
@@ -1293,18 +1330,15 @@ async function engineIteration() {
       return { messages: [NOTICE_TEXT.login_failed], waitMs: 0 };
     }
     const notice = await recordNotice(jobId, "login_unreachable", null);
-    return { messages: notice.message ? [notice.message] : [], waitMs: waitFrom(startedAt, snap.intervalSec) };
+    return {
+      messages: notice.message ? [notice.message] : [],
+      waitMs: waitFrom(startedAt, snap.intervalSec),
+    };
   }
 
-  let guard;
+  let orderState;
   try {
-    guard = evaluateGuard(
-      readOrderState()?.lastOrder,
-      ctx,
-      session.regNo,
-      CFG.cooldownMinutes,
-      jobId
-    );
+    orderState = readOrderState();
   } catch (err) {
     log(`Order state error: ${err.message}`);
     await finishJob(jobId, "failed", "state_unreadable");
@@ -1313,6 +1347,27 @@ async function engineIteration() {
       waitMs: 0,
     };
   }
+  if (orderState?.unresolvedOrder) {
+    log(
+      `Unresolved order guard active: ${unresolvedDetails(orderState.unresolvedOrder)}`
+    );
+    await finishJob(jobId, "blocked", "unresolved_order");
+    return {
+      messages: [
+        `${unresolvedDetails(orderState.unresolvedOrder)} is unresolved. ` +
+          "Check History, then run node bot.js --clear-unresolved from a terminal.",
+      ],
+      waitMs: 0,
+    };
+  }
+
+  const guard = evaluateGuard(
+    orderState?.lastOrder,
+    ctx,
+    session.regNo,
+    CFG.cooldownMinutes,
+    jobId
+  );
   if (guard) {
     await finishJob(jobId, "blocked", "guard_blocked");
     return { messages: [NOTICE_TEXT.guard_blocked], waitMs: 0 };
@@ -1331,12 +1386,18 @@ async function engineIteration() {
       };
     }
     const notice = await recordNotice(jobId, "menu_unavailable", null);
-    return { messages: notice.message ? [notice.message] : [], waitMs: waitFrom(startedAt, snap.intervalSec) };
+    return {
+      messages: notice.message ? [notice.message] : [],
+      waitMs: waitFrom(startedAt, snap.intervalSec),
+    };
   }
 
   if (menu.length === 0) {
     const notice = await recordNotice(jobId, "menu_empty", null);
-    return { messages: notice.message ? [notice.message] : [], waitMs: waitFrom(startedAt, snap.intervalSec) };
+    return {
+      messages: notice.message ? [notice.message] : [],
+      waitMs: waitFrom(startedAt, snap.intervalSec),
+    };
   }
 
   const checkedAt = new Date().toISOString();
@@ -1356,147 +1417,299 @@ async function engineIteration() {
   }
 
   const total = round2(
-    candidates.reduce((sum, candidate) => sum + candidate.item.price * candidate.qty, 0)
+    candidates.reduce(
+      (sum, candidate) => sum + candidate.item.price * candidate.qty,
+      0
+    )
   );
   if (total > CFG.maxTotal) {
     const notice = await recordNotice(jobId, "price_cap", NOTICE_TEXT.price_cap);
-    return { messages: notice.message ? [notice.message] : [], waitMs: waitFrom(startedAt, snap.intervalSec) };
+    return {
+      messages: notice.message ? [notice.message] : [],
+      waitMs: waitFrom(startedAt, snap.intervalSec),
+    };
   }
 
   const balance = await getBalance(session.regNo);
   if (balance === null || !Number.isFinite(balance)) {
     const notice = await recordNotice(jobId, "wallet_unavailable", null);
-    return { messages: notice.message ? [notice.message] : [], waitMs: waitFrom(startedAt, snap.intervalSec) };
+    return {
+      messages: notice.message ? [notice.message] : [],
+      waitMs: waitFrom(startedAt, snap.intervalSec),
+    };
   }
   if (balance < total) {
-    const notice = await recordNotice(jobId, "wallet_insufficient", NOTICE_TEXT.wallet_insufficient);
-    return { messages: notice.message ? [notice.message] : [], waitMs: waitFrom(startedAt, snap.intervalSec) };
+    const notice = await recordNotice(
+      jobId,
+      "wallet_insufficient",
+      NOTICE_TEXT.wallet_insufficient
+    );
+    return {
+      messages: notice.message ? [notice.message] : [],
+      waitMs: waitFrom(startedAt, snap.intervalSec),
+    };
   }
 
-  const commit = await commitOrder(jobId, candidates);
-  if (!commit.ok) {
-    if (commit.reason === "cancel" || commit.reason === "deadline") {
-      wakeEngine();
-      return { waitMs: 0 };
-    }
-    if (commit.reason === "price_cap") {
-      const notice = await recordNotice(jobId, "price_cap", NOTICE_TEXT.price_cap);
-      return { messages: notice.message ? [notice.message] : [], waitMs: waitFrom(startedAt, snap.intervalSec) };
-    }
-    return { waitMs: waitFrom(startedAt, snap.intervalSec) };
-  }
-
+  let lockAcquired = false;
   let orderNumber = null;
   try {
-    orderNumber = await getOrderNumber(session.internalId);
-    if (!(await recordOrderNumber(jobId, orderNumber))) {
-      throw new FatalError("Job stopped before recording the order number.");
+    try {
+      acquireLock();
+      lockAcquired = true;
+    } catch (err) {
+      log(`Order lock busy; waiting for next round: ${err.message}`);
+      return { waitMs: waitFrom(startedAt, snap.intervalSec) };
     }
 
-    log(`Order ${orderNumber}: inserting ${commit.candidates.length} line(s).`);
-    await insertOrder(
-      buildOrderPayload(
-        commit.candidates.map((candidate) => ({
-          item: candidate.item,
-          qty: candidate.qty,
-        })),
-        ctx,
-        session,
-        orderNumber
-      )
-    );
-
-    if (!(await markPaying(jobId))) {
-      throw new FatalError("Job stopped before payment.");
-    }
-    log(`Order ${orderNumber}: paying ${money(commit.total)}.`);
-    await payOrder(session, orderNumber, commit.total);
-  } catch (err) {
-    log(`Order attempt failed: ${err.message}`);
-    if (!orderNumber) {
+    // Revalidate menu availability/price and wallet balance immediately
+    // before reserving an order number.
+    let latestMenu;
+    try {
+      latestMenu = await getMenu(session.internalId, ctx.session, ctx.odt);
+    } catch (err) {
+      log(`Menu revalidation error: ${err.message}`);
       if (isNonRetryable(err)) {
-        await releaseOrderItems(jobId, "order_number_failed_stopped");
-        await finishJob(jobId, "failed", "order_number_failed_stopped");
+        await finishJob(jobId, "failed", "menu_failed");
         return {
-          messages: [NOTICE_TEXT.order_number_failed_stopped],
+          messages: ["The menu request was rejected; the job was stopped. See local logs."],
           waitMs: 0,
         };
       }
-      await releaseOrderItems(jobId, "order_number_failed");
+      return { waitMs: waitFrom(startedAt, snap.intervalSec) };
+    }
+    if (latestMenu.length === 0) {
+      return { waitMs: waitFrom(startedAt, snap.intervalSec) };
+    }
+
+    const confirmedLineIds = new Set(candidates.flatMap((c) => c.lineIds));
+    const confirmedLines = snap.pending.filter((line) =>
+      confirmedLineIds.has(line.lineId)
+    );
+    const freshResolved = confirmedLines.map((line) =>
+      resolveLine(latestMenu, line)
+    );
+    const freshChecks = buildChecks(freshResolved, new Date().toISOString());
+    const freshCandidates = groupAvailable(freshResolved, freshChecks);
+    if (
+      freshCandidates.length !== candidates.length ||
+      candidateKey(freshCandidates) !== candidateKey(candidates)
+    ) {
+      log("Menu availability or price changed before commit; rechecking.");
+      return { waitMs: waitFrom(startedAt, snap.intervalSec) };
+    }
+
+    const freshTotal = round2(
+      freshCandidates.reduce(
+        (sum, candidate) => sum + candidate.item.price * candidate.qty,
+        0
+      )
+    );
+    if (freshTotal > CFG.maxTotal) {
+      const notice = await recordNotice(
+        jobId,
+        "price_cap",
+        NOTICE_TEXT.price_cap
+      );
       return {
-        messages: [NOTICE_TEXT.order_number_failed],
+        messages: notice.message ? [notice.message] : [],
+        waitMs: waitFrom(startedAt, snap.intervalSec),
+      };
+    }
+    const latestBalance = await getBalance(session.regNo);
+    if (latestBalance === null || !Number.isFinite(latestBalance)) {
+      const notice = await recordNotice(jobId, "wallet_unavailable", null);
+      return {
+        messages: notice.message ? [notice.message] : [],
+        waitMs: waitFrom(startedAt, snap.intervalSec),
+      };
+    }
+    if (latestBalance < freshTotal) {
+      const notice = await recordNotice(
+        jobId,
+        "wallet_insufficient",
+        NOTICE_TEXT.wallet_insufficient
+      );
+      return {
+        messages: notice.message ? [notice.message] : [],
         waitMs: waitFrom(startedAt, snap.intervalSec),
       };
     }
 
-    await markNeedsAttention(jobId, orderNumber, "insert_or_payment_failed");
-    return {
-      messages: [
-        `Order ${orderNumber} may exist but payment did not complete. The bot will NOT retry. Check History before ordering again.`,
-      ],
-      waitMs: 0,
-    };
-  }
+    const commit = await commitOrder(jobId, freshCandidates);
+    if (!commit.ok) {
+      if (commit.reason === "cancel" || commit.reason === "deadline") {
+        wakeEngine();
+        return { waitMs: 0 };
+      }
+      if (commit.reason === "price_cap") {
+        const notice = await recordNotice(
+          jobId,
+          "price_cap",
+          NOTICE_TEXT.price_cap
+        );
+        return {
+          messages: notice.message ? [notice.message] : [],
+          waitMs: waitFrom(startedAt, snap.intervalSec),
+        };
+      }
+      return { waitMs: waitFrom(startedAt, snap.intervalSec) };
+    }
 
-  // The paid-order guard must be written before the job is marked paid.
-  const guardSaved = writeOrderState({
-    loginId: session.regNo,
-    jobId,
-    orderNumber,
-    paidAt: new Date().toISOString(),
-    date: ctx.odt,
-    sessionNo: String(ctx.session),
-    session: SESSION_NAMES[ctx.session],
-    item: commit.candidates.map((candidate) => candidate.item.name).join(", "),
-    qty: commit.candidates.reduce((sum, candidate) => sum + candidate.qty, 0),
-    total: commit.total,
-    items: commit.candidates.map((candidate) => ({
+    const commitCandidates = commit.candidates;
+    const commitTotal = commit.total;
+    const summary = commitCandidates
+      .map((candidate) => `${candidate.item.name} x${candidate.qty}`)
+      .join(", ");
+    const totalQty = commitCandidates.reduce(
+      (sum, candidate) => sum + candidate.qty,
+      0
+    );
+    const orderItems = commitCandidates.map((candidate) => ({
       name: candidate.item.name,
       qty: candidate.qty,
       price: candidate.item.price,
-    })),
-  });
+    }));
+    const attemptStartedAt = new Date().toISOString();
 
-  if (!guardSaved) {
-    await markNeedsAttention(jobId, orderNumber, "guard_state_failed");
-    return {
-      messages: [
-        `Order ${orderNumber} was paid, but the local paid-order guard could not be saved. Do NOT start another job. Check orders/ and History.`,
-      ],
-      waitMs: 0,
-    };
-  }
+    try {
+      orderNumber = await getOrderNumber(session.internalId);
 
-  const paid = await markPaid(
-    jobId,
-    orderNumber,
-    commit.candidates,
-    commit.total,
-    ctx,
-    session
-  );
+      // Persist the unresolved marker BEFORE the insert can create an order.
+      const markerSaved = writeUnresolvedOrder({
+        loginId: session.regNo,
+        orderNumber,
+        startedAt: attemptStartedAt,
+        date: ctx.odt,
+        sessionNo: String(ctx.session),
+        session: SESSION_NAMES[ctx.session],
+        item: summary,
+        qty: totalQty,
+        total: commitTotal,
+        items: orderItems,
+      });
+      if (!markerSaved) {
+        throw new FatalError(
+          "Could not save the unresolved-order marker; refusing to insert."
+        );
+      }
 
-  const summary = commit.candidates
-    .map((candidate) => `${candidate.item.name} x${candidate.qty}`)
-    .join(", ");
-  let message = `Paid order ${orderNumber}: ${summary}. Total ${money(commit.total)}.`;
-  if (paid.updated && paid.remaining === 0) {
-    message += " Job complete; all items were ordered.";
-  } else if (paid.updated) {
-    if (paid.pending !== "none") {
+      if (!(await recordOrderNumber(jobId, orderNumber))) {
+        throw new FatalError("Job stopped before recording the order number.");
+      }
+
+      log(`Order ${orderNumber}: inserting ${commitCandidates.length} line(s).`);
+      await insertOrder(
+        buildOrderPayload(
+          commitCandidates.map((candidate) => ({
+            item: candidate.item,
+            qty: candidate.qty,
+          })),
+          ctx,
+          session,
+          orderNumber
+        )
+      );
+
+      if (!(await markPaying(jobId))) {
+        throw new FatalError("Job stopped before payment.");
+      }
+      log(`Order ${orderNumber}: paying ${money(commitTotal)}.`);
+      await payOrder(session, orderNumber, commitTotal);
+    } catch (err) {
+      log(`Order attempt failed: ${err.message}`);
+      if (!orderNumber) {
+        if (isNonRetryable(err)) {
+          await releaseOrderItems(jobId, "order_number_failed_stopped");
+          await finishJob(jobId, "failed", "order_number_failed_stopped");
+          return {
+            messages: [NOTICE_TEXT.order_number_failed_stopped],
+            waitMs: 0,
+          };
+        }
+        await releaseOrderItems(jobId, "order_number_failed");
+        return {
+          messages: [NOTICE_TEXT.order_number_failed],
+          waitMs: waitFrom(startedAt, snap.intervalSec),
+        };
+      }
+
+      writeUnresolvedOrder({
+        loginId: session.regNo,
+        orderNumber,
+        startedAt: attemptStartedAt,
+        date: ctx.odt,
+        sessionNo: String(ctx.session),
+        session: SESSION_NAMES[ctx.session],
+        item: summary,
+        qty: totalQty,
+        total: commitTotal,
+        items: orderItems,
+      });
+      await markNeedsAttention(jobId, orderNumber, "insert_or_payment_failed");
+      return {
+        messages: [
+          `Order ${orderNumber} may exist but payment did not complete. The bot will NOT retry. Check History before ordering again.`,
+        ],
+        waitMs: 0,
+      };
+    }
+
+    // Writing the paid state also clears the unresolved-order guard.
+    const guardSaved = writeOrderState(
+      {
+        loginId: session.regNo,
+        jobId,
+        orderNumber,
+        paidAt: new Date().toISOString(),
+        date: ctx.odt,
+        sessionNo: String(ctx.session),
+        session: SESSION_NAMES[ctx.session],
+        item: summary,
+        qty: totalQty,
+        total: commitTotal,
+        items: orderItems,
+      },
+      null
+    );
+
+    if (!guardSaved) {
+      await markNeedsAttention(jobId, orderNumber, "guard_state_failed");
+      return {
+        messages: [
+          `Order ${orderNumber} was paid, but the local paid-order guard could not be saved. Do NOT start another job. Check orders/ and History.`,
+        ],
+        waitMs: 0,
+      };
+    }
+
+    const paid = await markPaid(
+      jobId,
+      orderNumber,
+      commitCandidates,
+      commitTotal
+    );
+
+    let message = `Paid order ${orderNumber}: ${summary}. Total ${money(commitTotal)}.`;
+    if (paid.updated && paid.remaining === 0) {
+      message += " Job complete; all items were ordered.";
+    } else if (paid.updated) {
+      if (paid.pending !== "none") {
+        message += ` Pending: ${paid.pending}. The next check is in ${snap.intervalSec}s.`;
+      }
+      if (paid.waiting > 0) {
+        message += ` Waiting for a choice: ${paid.waitingItems}. Use /choose.`;
+      }
+    } else {
       message += ` Pending: ${paid.pending}. The next check is in ${snap.intervalSec}s.`;
     }
-    if (paid.waiting > 0) {
-      message += ` Waiting for a choice: ${paid.waitingItems}. Use /choose.`;
-    }
-  } else {
-    message += ` Pending: ${paid.pending}. The next check is in ${snap.intervalSec}s.`;
-  }
 
-  return {
-    messages: [message],
-    waitMs: paid.updated && paid.remaining === 0 ? 0 : snap.intervalSec * 1000,
-  };
+    return {
+      messages: [message],
+      waitMs: paid.updated && paid.remaining === 0 ? 0 : snap.intervalSec * 1000,
+    };
+  } finally {
+    if (lockAcquired) releaseLock();
+  }
 }
 
 async function engineLoop() {
@@ -1529,7 +1742,9 @@ async function engineLoop() {
     }
 
     if (outcome.idle) {
-      await waitForEngine(null);
+      // Keep polling the shared queue so CLI enqueues or --clear-unresolved
+      // are noticed even while the daemon has no active job.
+      await waitForEngine(CFG.intervalSec * 1000);
     } else {
       await waitForEngine(outcome.waitMs);
     }
@@ -1542,48 +1757,73 @@ async function engineLoop() {
 
 async function recoverOnStartup() {
   const messages = await withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.status !== "running") return [];
-
-    if (job.phase === "ordering" || job.phase === "paying") {
-      job.status = "needs_attention";
-      job.phase = "checking";
-      job.needsAttentionOrderNumber = job.currentOrderNumber ?? null;
-      job.lastNotice = "interrupted";
-      job.lastNoticeAt = new Date().toISOString();
-      saveJob(job);
-      try {
-        acquireLock();
-        releaseLock();
-      } catch {
-        /* another live process owns the order lock */
+    const { ctx, loginId, path } = currentQueueIdentity();
+    jobPath = path;
+    const result = await updateQueueFile(path, async (job) => {
+      if (!job) {
+        jobCache = null;
+        return { messages: [] };
       }
-      return [
-        job.needsAttentionOrderNumber
-          ? `Order ${job.needsAttentionOrderNumber} may exist but did not finish. Check History; the bot will not retry.`
-          : "An order attempt was interrupted before an order number was recorded. Check History; the bot will not retry.",
-      ];
-    }
+      jobCache = job;
+      if (job.status !== "running") return { messages: [] };
+      const nowIso = new Date().toISOString();
 
-    for (const item of job.items) {
-      if (item.status === "in_flight") item.status = "pending";
-    }
+      if (job.phase === "ordering" || job.phase === "paying") {
+        const orderNumber =
+          job.currentOrderNumber ?? job.needsAttentionOrderNumber ?? null;
+        job.status = "needs_attention";
+        job.phase = "checking";
+        job.cancelRequested = false;
+        job.needsAttentionOrderNumber = orderNumber;
+        job.lastNotice = "interrupted";
+        job.lastNoticeAt = nowIso;
+        job.updatedAt = nowIso;
 
-    if (!isOrderLockHeld()) {
-      try {
-        acquireLock();
-      } catch (err) {
-        log(`Could not resume the job: ${err.message}`);
-        job.status = "blocked";
-        job.lastNotice = "external_bot_running";
-        job.lastNoticeAt = new Date().toISOString();
-        saveJob(job);
-        return ["Another bot process is running. The saved job is blocked; nothing was ordered."];
+        const inFlight = job.items.filter((item) => item.status === "in_flight");
+        try {
+          writeUnresolvedOrder({
+            loginId: job.loginId || loginId || "",
+            orderNumber: orderNumber ?? "unknown",
+            startedAt: job.updatedAt,
+            date: job.date || ctx.odt,
+            sessionNo: job.sessionNo || String(ctx.session),
+            session: job.session || SESSION_NAMES[ctx.session],
+            item: inFlight.map((item) => `${item.query} x${item.qty}`).join(", "),
+            qty: inFlight.reduce((sum, item) => sum + item.qty, 0),
+            total: 0,
+            items: inFlight.map((item) => ({
+              name: item.query,
+              qty: item.qty,
+              price: null,
+            })),
+          });
+        } catch (err) {
+          log(`Could not persist unresolved marker: ${err.message}`);
+        }
+
+        return {
+          messages: [
+            orderNumber
+              ? `Order ${orderNumber} may exist but did not finish. Check History; the bot will not retry.`
+              : "An order attempt was interrupted before an order number was recorded. Check History; the bot will not retry.",
+          ],
+          queue: job,
+        };
       }
-    }
 
-    saveJob(job);
-    return [];
+      let changed = false;
+      for (const item of job.items) {
+        if (item.status === "in_flight") {
+          item.status = "pending";
+          changed = true;
+        }
+      }
+      if (!changed) return { messages: [] };
+      job.updatedAt = nowIso;
+      return { messages: [], queue: job };
+    });
+    if (result.queue) jobCache = result.queue;
+    return result.messages ?? [];
   });
 
   for (const message of messages) await sendOwnerMessage(message);
@@ -1622,131 +1862,158 @@ async function handleOrder(message, args) {
     return;
   }
 
+  const raw = String(args ?? "");
   const outcome = await withJobLock(async () => {
-    let job = jobCache;
+    const { ctx, loginId, path } = currentQueueIdentity();
+    jobPath = path;
+    const result = await updateQueueFile(path, async (job) => {
+      const now = new Date();
+      const nowIso = now.toISOString();
 
-    if (
-      job?.status === "running" &&
-      Date.parse(job.deadline) <= Date.now()
-    ) {
-      if (job.phase !== "checking") {
-        return {
-          reply:
-            "An order or payment is in progress. Wait for it to finish before starting a new job.",
-        };
-      }
-      job.status = "expired";
-      job.phase = "checking";
-      job.cancelRequested = false;
-      job.lastNotice = "deadline_reached";
-      job.lastNoticeAt = new Date().toISOString();
-      releaseLock();
-      saveJob(job);
-      job = null;
-    }
-
-    if (job?.status === "needs_attention") {
-      return {
-        reply:
-          "The previous job needs attention. Check History, stop the daemon, remove state/job.json, and restart the daemon before starting a new order.",
-      };
-    }
-
-    if (job?.status === "running") {
-      if (job.cancelRequested) {
-        return { reply: "The job is cancelling. Wait for it to stop, then send /order again." };
-      }
-
-      const candidateItems = job.items.map((item) => ({ ...item }));
-      const added = [];
-      for (const line of lines) {
-        const waiting = candidateItems.find(
-          (item) => item.status === "needs_choice" && item.key === line.key
-        );
-        if (waiting) {
+      if (job?.status === "running" && Date.parse(job.deadline) <= now.getTime()) {
+        if (job.phase !== "checking") {
           return {
             reply:
-              `"${waiting.query}" is already waiting for a choice. ` +
-              "Use /choose with one of its options, or /cancel if you no longer want it.",
+              "An order or payment is in progress. Wait for it to finish before starting a new job.",
           };
         }
-        const existing = candidateItems.find(
-          (item) => item.status === "pending" && item.key === line.key
-        );
-        if (existing) {
-          const oldQty = existing.qty;
-          existing.qty += line.qty;
-          added.push(
-            `${displayItemName(existing)} +${line.qty} (now x${existing.qty}, was x${oldQty})`
-          );
-        } else {
-          const nextId =
-            candidateItems.reduce((max, item) => Math.max(max, item.lineId), 0) + 1;
-          candidateItems.push({
-            lineId: nextId,
-            query: line.query,
-            key: line.key,
-            qty: line.qty,
-            status: "pending",
-            lastCheck: null,
-          });
-          added.push(`${line.query} x${line.qty}`);
+        job.status = "expired";
+        job.phase = "checking";
+        job.cancelRequested = false;
+        job.lastNotice = "deadline_reached";
+        job.lastNoticeAt = nowIso;
+        job.updatedAt = nowIso;
+      }
+
+      if (job?.status === "needs_attention") {
+        return {
+          reply:
+            "The previous job needs attention. Check History, then run node bot.js --clear-unresolved from a terminal before starting a new order.",
+        };
+      }
+
+      if (job?.status === "running") {
+        if (job.cancelRequested) {
+          return {
+            reply: "The job is cancelling. Wait for it to stop, then send /order again.",
+          };
         }
+
+        const candidateItems = job.items.map((item) => ({ ...item }));
+        const added = [];
+        const requests = Array.isArray(job.requests) ? job.requests : [];
+        const seq =
+          requests.reduce((max, request) => Math.max(max, request.seq || 0), 0) + 1;
+        const requestId = `tg-${seq}-${now.getTime().toString(36)}`;
+        let itemSeq = 0;
+
+        for (const line of lines) {
+          const waiting = candidateItems.find(
+            (item) => item.status === "needs_choice" && item.key === line.key
+          );
+          if (waiting) {
+            return {
+              reply:
+                `"${waiting.query}" is already waiting for a choice. ` +
+                "Use /choose with one of its options, or /cancel if you no longer want it.",
+            };
+          }
+          const existing = candidateItems.find(
+            (item) => item.status === "pending" && item.key === line.key
+          );
+          if (existing) {
+            const oldQty = existing.qty;
+            existing.qty += line.qty;
+            added.push(
+              `${displayItemName(existing)} +${line.qty} (now x${existing.qty}, was x${oldQty})`
+            );
+          } else {
+            const nextId =
+              candidateItems.reduce((max, item) => Math.max(max, item.lineId), 0) + 1;
+            itemSeq += 1;
+            candidateItems.push({
+              lineId: nextId,
+              requestId,
+              requestSeq: seq,
+              itemSeq,
+              query: line.query,
+              key: line.key,
+              qty: line.qty,
+              status: "pending",
+              first: false,
+              autoConfirm: true,
+              lastCheck: null,
+            });
+            added.push(`${line.query} x${line.qty}`);
+          }
+        }
+
+        try {
+          validateJobCaps(activePendingItems({ items: candidateItems }));
+        } catch (err) {
+          return { reply: `Not added: ${err.message}` };
+        }
+
+        job.items = candidateItems;
+        if (!Array.isArray(job.requests)) job.requests = [];
+        job.requests.push({
+          requestId,
+          seq,
+          raw,
+          source: "telegram",
+          autoConfirm: true,
+          first: false,
+          createdAt: nowIso,
+        });
+        job.updatedAt = nowIso;
+        const waiting = needsChoiceItems(job);
+        return {
+          reply:
+            `Added: ${added.join(", ")}.\n` +
+            `Pending now: ${formatPending(job)}.\n` +
+            (waiting.length
+              ? `Waiting for a choice: ${formatItemList(waiting)}. Use /choose.\n`
+              : "") +
+            "The active order is not changed; new items are checked from the next round.",
+          queue: job,
+        };
       }
 
       try {
-        validateJobCaps(activePendingItems({ items: candidateItems }));
+        validateJobCaps(lines);
       } catch (err) {
-        return { reply: `Not added: ${err.message}` };
+        return { reply: `Not started: ${err.message}` };
       }
 
-      job.items = candidateItems;
-      saveJob(job);
-      wakeEngine();
-      const waiting = needsChoiceItems(job);
+      const nextJob =
+        job ??
+        createQueue(ctx, loginId, {
+          maxMinutes: CFG.jobMaxMinutes,
+          intervalSec: CFG.intervalSec,
+        });
+      appendQueueRequest(nextJob, lines, {
+        raw,
+        source: "telegram",
+        autoConfirm: true,
+        first: false,
+        ctx,
+        maxMinutes: CFG.jobMaxMinutes,
+        intervalSec: CFG.intervalSec,
+      });
       return {
         reply:
-          `Added: ${added.join(", ")}.\n` +
-          `Pending now: ${formatPending(job)}.\n` +
-          (waiting.length
-            ? `Waiting for a choice: ${formatItemList(waiting)}. Use /choose.\n`
-            : "") +
-          `The active order is not changed; new items are checked from the next round.`,
-      };
-    }
-
-    try {
-      validateJobCaps(lines);
-    } catch (err) {
-      return { reply: `Not started: ${err.message}` };
-    }
-
-    try {
-      acquireLock();
-    } catch (err) {
-      log(`Cannot start job: ${err.message}`);
-      return { reply: NOTICE_TEXT.cannot_start_lock };
-    }
-
-    try {
-      job = newJob(lines);
-      saveJob(job);
-      wakeEngine();
-      return {
-        reply:
-          `Started job ${job.jobId}.\n` +
+          `Started job ${nextJob.jobId}.\n` +
           `Items: ${formatItemList(lines)}.\n` +
-          `Checking every ${job.intervalSec}s. /status to monitor, /cancel to stop.`,
+          `Checking every ${nextJob.intervalSec}s. /status to monitor, /cancel to stop.`,
+        queue: nextJob,
       };
-    } catch (err) {
-      try {
-        releaseLock();
-      } catch {
-        /* ignore */
-      }
-      log(`Could not start job: ${err.message}`);
-      return { reply: "Could not start the job because the job state could not be saved." };
+    });
+
+    if (result.queue) {
+      jobCache = result.queue;
+      wakeEngine();
     }
+    return { reply: result.reply };
   });
 
   await sendOwnerMessage(outcome.reply);
@@ -1871,13 +2138,18 @@ async function idleStatus() {
 
   let guardText = "clear";
   try {
-    const guard = evaluateGuard(
-      readOrderState()?.lastOrder,
-      ctx,
-      session.regNo,
-      CFG.cooldownMinutes
-    );
-    if (guard) guardText = "blocked (already paid in this session)";
+    const state = readOrderState();
+    if (state?.unresolvedOrder) {
+      guardText = `blocked (unresolved order ${state.unresolvedOrder.orderNumber ?? "unknown"})`;
+    } else {
+      const guard = evaluateGuard(
+        state?.lastOrder,
+        ctx,
+        session.regNo,
+        CFG.cooldownMinutes
+      );
+      if (guard) guardText = `blocked (${guard.reason})`;
+    }
   } catch {
     guardText = "order state unreadable";
   }
@@ -2018,79 +2290,102 @@ async function handleChoose(args) {
   }
 
   const reply = await withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.status !== "running") {
-      return "No active job.";
-    }
-    if (job.cancelRequested) {
-      return "The job is cancelling. Wait for it to stop.";
-    }
-    if (Date.parse(job.deadline) <= Date.now()) {
+    const { path } = currentQueueIdentity();
+    jobPath = path;
+    const result = await updateQueueFile(path, async (job) => {
+      if (!job || job.status !== "running") {
+        return { reply: "No active job." };
+      }
+      if (job.cancelRequested) {
+        return { reply: "The job is cancelling. Wait for it to stop." };
+      }
       if (job.phase !== "checking") {
-        return "The deadline passed while an order or payment is in progress. Wait for it to finish.";
+        return {
+          reply: "An order or payment is in progress. Wait for it to finish.",
+        };
       }
-      job.status = "expired";
-      job.phase = "checking";
-      job.cancelRequested = false;
-      job.lastNotice = "deadline_reached";
-      job.lastNoticeAt = new Date().toISOString();
-      releaseLock();
-      saveJob(job);
-      return "The job deadline has passed; nothing else was ordered.";
-    }
-
-    const waiting = needsChoiceItems(job);
-    if (waiting.length === 0) {
-      return "No item is waiting for a choice.";
-    }
-
-    let target;
-    if (parsed.lineId === undefined) {
-      if (waiting.length > 1) {
-        return (
-          "Several items need a choice. Use /choose <lineId> <number>:\n" +
-          formatWaitingLines(waiting)
-        );
+      const now = Date.now();
+      const nowIso = new Date(now).toISOString();
+      if (Date.parse(job.deadline) <= now) {
+        job.status = "expired";
+        job.phase = "checking";
+        job.cancelRequested = false;
+        job.lastNotice = "deadline_reached";
+        job.lastNoticeAt = nowIso;
+        job.updatedAt = nowIso;
+        return {
+          reply: "The job deadline has passed; nothing else was ordered.",
+          queue: job,
+        };
       }
-      target = waiting[0];
-    } else {
-      target = waiting.find((item) => item.lineId === parsed.lineId);
-      if (!target) {
-        return (
-          `Line ${parsed.lineId} is not waiting for a choice. Waiting:\n` +
-          formatWaitingLines(waiting)
-        );
+
+      const waiting = needsChoiceItems(job);
+      if (waiting.length === 0) {
+        return { reply: "No item is waiting for a choice." };
       }
-    }
 
-    const choices = target.choices ?? [];
-    if (parsed.choice > choices.length) {
-      return `Invalid choice. Use a number from 1 to ${choices.length}.`;
-    }
-    const choice = choices[parsed.choice - 1];
-    if (!choice || typeof choice.name !== "string" || !choice.name.trim()) {
-      return "That option is no longer valid. Use /status to see the current choices.";
-    }
+      let target;
+      if (parsed.lineId === undefined) {
+        if (waiting.length > 1) {
+          return {
+            reply:
+              "Several items need a choice. Use /choose <lineId> <number>:\n" +
+              formatWaitingLines(waiting),
+          };
+        }
+        target = waiting[0];
+      } else {
+        target = waiting.find((item) => item.lineId === parsed.lineId);
+        if (!target) {
+          return {
+            reply:
+              `Line ${parsed.lineId} is not waiting for a choice. Waiting:\n` +
+              formatWaitingLines(waiting),
+          };
+        }
+      }
 
-    target.selectedName = cleanMenuName(choice.name);
-    target.selectedProductId =
-      typeof choice.productId === "string" ? choice.productId : null;
-    target.status = "pending";
-    target.choices = [];
-    target.lastCheck = null;
-    saveJob(job);
-    wakeEngine();
+      const choices = target.choices ?? [];
+      if (parsed.choice > choices.length) {
+        return { reply: `Invalid choice. Use a number from 1 to ${choices.length}.` };
+      }
+      const choice = choices[parsed.choice - 1];
+      if (!choice || typeof choice.name !== "string" || !choice.name.trim()) {
+        return {
+          reply: "That option is no longer valid. Use /status to see the current choices.",
+        };
+      }
 
-    const remaining = needsChoiceItems(job);
-    if (remaining.length) {
-      return (
-        `Selected "${target.selectedName}" for "${target.query}" x${target.qty}.\n` +
-        "Still waiting for a choice:\n" +
-        formatWaitingLines(remaining) +
-        "\nUse /choose <lineId> <number>."
-      );
+      target.selectedName = cleanMenuName(choice.name);
+      target.selectedProductId =
+        typeof choice.productId === "string" ? choice.productId : null;
+      target.status = "pending";
+      target.choices = [];
+      target.lastCheck = null;
+      job.updatedAt = nowIso;
+
+      const remaining = needsChoiceItems(job);
+      if (remaining.length) {
+        return {
+          reply:
+            `Selected "${target.selectedName}" for "${target.query}" x${target.qty}.\n` +
+            "Still waiting for a choice:\n" +
+            formatWaitingLines(remaining) +
+            "\nUse /choose <lineId> <number>.",
+          queue: job,
+        };
+      }
+      return {
+        reply: `Selected "${target.selectedName}" for "${target.query}" x${target.qty}. Checking the order now.`,
+        queue: job,
+      };
+    });
+
+    if (result.queue) {
+      jobCache = result.queue;
+      wakeEngine();
     }
-    return `Selected "${target.selectedName}" for "${target.query}" x${target.qty}. Checking the order now.`;
+    return result.reply;
   });
 
   await sendOwnerMessage(reply);
@@ -2098,7 +2393,11 @@ async function handleChoose(args) {
 
 async function handleStatus() {
   const snapshot = await withJobLock(async () => {
-    return jobCache ? JSON.parse(JSON.stringify(jobCache)) : null;
+    const { path } = currentQueueIdentity();
+    jobPath = path;
+    const job = readQueueFile(path);
+    jobCache = job;
+    return job;
   });
 
   if (snapshot?.status === "running") {
@@ -2114,29 +2413,44 @@ async function handleStatus() {
 
 async function handleCancel() {
   const result = await withJobLock(async () => {
-    const job = jobCache;
-    if (!job || job.status !== "running") {
-      return "No active job to cancel.";
+    const { path } = currentQueueIdentity();
+    jobPath = path;
+    const result = await updateQueueFile(path, async (job) => {
+      if (!job || job.status !== "running") {
+        return { reply: "No active job to cancel." };
+      }
+      if (job.phase === "ordering" || job.phase === "paying") {
+        return {
+          reply:
+            "Cannot cancel safely: an order or payment is in progress. Wait for it to finish.",
+        };
+      }
+      if (job.cancelRequested) {
+        return { reply: "Cancellation is already requested." };
+      }
+      job.cancelRequested = true;
+      job.updatedAt = new Date().toISOString();
+      return {
+        reply: "Cancellation requested. The job will stop before the next order.",
+        queue: job,
+      };
+    });
+    if (result.queue) {
+      jobCache = result.queue;
+      wakeEngine();
     }
-    if (job.phase === "ordering" || job.phase === "paying") {
-      return "Cannot cancel safely: an order or payment is in progress. Wait for it to finish.";
-    }
-    if (job.cancelRequested) {
-      return "Cancellation is already requested.";
-    }
-    job.cancelRequested = true;
-    saveJob(job);
-    wakeEngine();
-    return "Cancellation requested. The job will stop before the next order.";
+    return result.reply;
   });
   await sendOwnerMessage(result);
 }
 
 async function handlePing() {
   const snapshot = await withJobLock(async () => {
-    return jobCache
-      ? { status: jobCache.status, phase: jobCache.phase }
-      : null;
+    const { path } = currentQueueIdentity();
+    jobPath = path;
+    const job = readQueueFile(path);
+    jobCache = job;
+    return job ? { status: job.status, phase: job.phase } : null;
   });
   const uptimeSec = Math.round((Date.now() - STARTED_AT) / 1000);
   const minutes = Math.floor(uptimeSec / 60);
@@ -2313,6 +2627,10 @@ function shutdown(signal) {
 // ---------------------------------------------------------------------------
 
 async function main() {
+  const reset = performOneTimeReset();
+  if (reset.performed) {
+    console.log(`[${clock()}] One-time reset removed previous orders, queues, and legacy job state.`);
+  }
   acquireDaemonLock();
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));

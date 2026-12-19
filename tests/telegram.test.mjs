@@ -301,6 +301,16 @@ function sentText() {
   return telegram.sent.map((entry) => entry.text).join("\n---\n");
 }
 
+function readCurrentQueue() {
+  const queueDir = join(stateDir, "queues");
+  const files = readdirSync(queueDir).filter((name) => name.endsWith(".json"));
+  assert.equal(files.length, 1, `expected one queue file, got ${files.join(", ")}`);
+  return {
+    path: join(queueDir, files[0]),
+    queue: JSON.parse(readFileSync(join(queueDir, files[0]), "utf8")),
+  };
+}
+
 async function waitForText(text, timeoutMs = 10_000) {
   return waitFor(
     () => telegram.sent.some((entry) => entry.text.includes(text)),
@@ -506,6 +516,15 @@ async function main() {
     "job waiting for a choice after partial payment"
   );
 
+  const choiceLineId = await waitFor(() => {
+    const { queue } = readCurrentQueue();
+    const item = queue.items.find(
+      (entry) =>
+        entry.query === "Chicken Biryani" && entry.status === "needs_choice"
+    );
+    return item?.lineId ?? null;
+  }, "Chicken Biryani line id in queue");
+
   const statusChoiceStart = telegram.sent.length;
   pushUpdate("/status");
   await waitFor(
@@ -515,8 +534,8 @@ async function main() {
         .some(
           (entry) =>
             entry.text.includes("Needs choice:") &&
-            entry.text.includes("[line 2]") &&
-            entry.text.includes("Use /choose 2 <number>")
+            entry.text.includes(`[line ${choiceLineId}]`) &&
+            entry.text.includes(`Use /choose ${choiceLineId} <number>`)
         ),
     "status choice details"
   );
@@ -532,7 +551,7 @@ async function main() {
   );
 
   const insertedThroughChoice = foodpark.inserted.length;
-  pushUpdate("/choose 2 1");
+  pushUpdate(`/choose ${choiceLineId} 1`);
   await waitFor(
     () => foodpark.inserted.length === insertedThroughChoice + 1,
     "chosen item order"
@@ -573,41 +592,46 @@ async function main() {
   const insertsBeforeRecovery = foodpark.inserted.length;
 
   const now = new Date();
-  writeFileSync(
-    join(stateDir, "job.json"),
-    `${JSON.stringify(
+  const { path: recoveryQueuePath, queue: existingQueue } = readCurrentQueue();
+  const nextLineId =
+    existingQueue.items.reduce((max, item) => Math.max(max, item.lineId), 0) + 1;
+  const recoveryQueue = {
+    ...existingQueue,
+    status: "running",
+    phase: "paying",
+    updatedAt: now.toISOString(),
+    deadline: new Date(now.getTime() + 5 * 60_000).toISOString(),
+    intervalSec: 1,
+    requests: [],
+    items: [
       {
-        version: 1,
-        jobId: "recovery-job",
-        status: "running",
-        phase: "paying",
-        createdAt: now.toISOString(),
-        updatedAt: now.toISOString(),
-        deadline: new Date(now.getTime() + 5 * 60_000).toISOString(),
-        intervalSec: 1,
-        items: [
-          {
-            lineId: 1,
-            query: "Item 6",
-            key: "item 6",
-            qty: 1,
-            status: "in_flight",
-            lastCheck: null,
-          },
-        ],
-        payments: [],
-        lastNotice: null,
-        lastNoticeAt: null,
-        notifiedNotices: [],
-        lastRoundAt: null,
-        cancelRequested: false,
-        currentOrderNumber: "ORDRECOVER",
-        needsAttentionOrderNumber: null,
+        lineId: nextLineId,
+        requestId: "recovery-request",
+        requestSeq: 1,
+        itemSeq: 1,
+        query: "Item 6",
+        key: "item 6",
+        qty: 1,
+        status: "in_flight",
+        first: false,
+        autoConfirm: true,
+        lastCheck: null,
       },
-      null,
-      2
-    )}\n`
+    ],
+    payments: [],
+    lastNotice: null,
+    lastNoticeAt: null,
+    notifiedNotices: [],
+    lastRoundAt: null,
+    cancelRequested: false,
+    currentOrderNumber: "ORDRECOVER",
+    needsAttentionOrderNumber: null,
+  };
+  writeFileSync(
+    recoveryQueuePath,
+    `${JSON.stringify(recoveryQueue, null, 2)}\n`
   );
+  assert.equal(existsSync(join(stateDir, "job.json")), false);
 
   startDaemon();
   await waitForText("Order ORDRECOVER may exist but did not finish.");
