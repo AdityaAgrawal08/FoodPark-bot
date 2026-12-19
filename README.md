@@ -259,7 +259,7 @@ journalctl --user -u foodpark-telegram -f
 
 Dependabot cannot bump the Node.js runtime/`engines` requirement, so this repository uses a Dependabot-style GitHub Actions workflow instead:
 
-- `.github/workflows/node-release-pr.yml` runs on a schedule (every 5 minutes) and on manual `workflow_dispatch`.
+- `.github/workflows/node-release-pr.yml` runs once a day and on manual `workflow_dispatch`.
 - `scripts/node-release.mjs` reads the current pinned version from `.nvmrc`, fetches `https://nodejs.org/dist/index.json`, and selects the newest stable release (prereleases/alphas are ignored).
 - When a newer stable release exists, it fetches release details from the internet: the Node.js release index entry, the GitHub release notes, the Node.js release blog page, and `SHASUMS256.txt` distribution checksums.
 - It updates `.nvmrc`, `package.json` (`engines.node`), `foodpark.js` (`MIN_NODE_VERSION`), the `bot.js` header comment, `README.md`, and `.env.example`.
