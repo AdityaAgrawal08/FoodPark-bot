@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const temp = mkdtempSync("/tmp/opencode/fp-cli-");
 const ordersDir = join(temp, "orders");
+const stateDir = join(temp, "state");
 
 function json(res, status, value) {
   const data = Buffer.from(JSON.stringify(value));
@@ -26,7 +33,7 @@ function bodyOf(req) {
   });
 }
 
-const calls = { inserted: [], payments: [], qr: 0 };
+const calls = { inserted: [], payments: [], qr: 0, orders: 0 };
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -59,7 +66,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, [{ bal: 500 }]);
     }
     if (url.pathname === "/api/GetOrderIdDetails") {
-      return json(res, 200, [{ OrderNo: "ORDCLI" }]);
+      calls.orders += 1;
+      return json(res, 200, [{ OrderNo: `ORDCLI${calls.orders}` }]);
     }
     if (url.pathname === "/api/GetOutletListInsert") {
       calls.inserted.push(body);
@@ -84,25 +92,24 @@ const server = http.createServer(async (req, res) => {
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const apiBase = `http://127.0.0.1:${server.address().port}`;
 
-try {
-  const childEnv = {
-    ...process.env,
-    FOODPARK_API: apiBase,
-    FOODPARK_ORDERS_DIR: ordersDir,
-    LOGIN_ID: "test-login",
-    PIN: "1234",
-    WEBHOOK_URL: "",
-    NOTIFY: "",
-    AUTO_CONFIRM: "",
-    INTERVAL: "1",
-  };
-
+async function runBot(args) {
   const child = spawn(
     process.execPath,
-    ["bot.js", "Item 1", "--qty", "2", "--yes"],
+    ["bot.js", ...args],
     {
       cwd: ROOT,
-      env: childEnv,
+      env: {
+        ...process.env,
+        FOODPARK_API: apiBase,
+        FOODPARK_STATE_DIR: stateDir,
+        FOODPARK_ORDERS_DIR: ordersDir,
+        LOGIN_ID: "test-login",
+        PIN: "1234",
+        WEBHOOK_URL: "",
+        NOTIFY: "",
+        AUTO_CONFIRM: "",
+        INTERVAL: "1",
+      },
       stdio: ["ignore", "pipe", "pipe"],
     }
   );
@@ -114,11 +121,28 @@ try {
   child.stderr.on("data", (chunk) => {
     output += chunk.toString();
   });
+  const exitCode = await new Promise((resolve) => {
+    const timer = setTimeout(() => child.kill("SIGKILL"), 8000);
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+  });
+  return { exitCode, output };
+}
 
-  const exitCode = await new Promise((resolve) => child.on("exit", resolve));
-  assert.equal(exitCode, 0, output);
-  assert.equal(calls.inserted.length, 1, output);
-  assert.equal(calls.payments.length, 1, output);
+try {
+  const first = await runBot([
+    "Item 1",
+    "--qty",
+    "2",
+    "--yes",
+    "--session",
+    "2",
+  ]);
+  assert.equal(first.exitCode, 0, first.output);
+  assert.equal(calls.inserted.length, 1, first.output);
+  assert.equal(calls.payments.length, 1, first.output);
   assert.equal(calls.inserted[0].items.length, 1);
   assert.equal(calls.inserted[0].items[0].ides, "Item 1");
   assert.equal(calls.inserted[0].items[0].quantity, 2);
@@ -127,36 +151,54 @@ try {
   assert.equal(calls.qr, 1);
 
   const state = JSON.parse(readFileSync(join(ordersDir, "state.json"), "utf8"));
-  assert.equal(state.lastOrder.orderNumber, "ORDCLI");
+  assert.equal(state.lastOrder.orderNumber, "ORDCLI1");
   assert.equal(state.lastOrder.qty, 2);
   assert.equal(state.lastOrder.total, 80);
+  assert.equal(state.unresolvedOrder, null);
   assert.ok(
-    readdirSync(ordersDir).some((name) => name === "order-ORDCLI-qr.png"),
+    readdirSync(ordersDir).some((name) => name === "order-ORDCLI1-qr.png"),
     "CLI should still save the local QR PNG"
   );
-
-  // The paid-order guard must block a second manual run in the same session.
-  const repeat = spawn(
-    process.execPath,
-    ["bot.js", "Item 1", "--yes"],
-    {
-      cwd: ROOT,
-      env: childEnv,
-      stdio: ["ignore", "pipe", "pipe"],
-    }
+  assert.equal(existsSync(join(stateDir, ".reset-v2.json")), true);
+  const queueFiles = readdirSync(join(stateDir, "queues"));
+  assert.equal(queueFiles.length, 1);
+  const queue = JSON.parse(
+    readFileSync(join(stateDir, "queues", queueFiles[0]), "utf8")
   );
-  let repeatOutput = "";
-  repeat.stdout.on("data", (chunk) => {
-    repeatOutput += chunk.toString();
-  });
-  repeat.stderr.on("data", (chunk) => {
-    repeatOutput += chunk.toString();
-  });
-  const repeatExit = await new Promise((resolve) => repeat.on("exit", resolve));
-  assert.equal(repeatExit, 1, repeatOutput);
-  assert.match(repeatOutput, /Refusing to order/, repeatOutput);
-  assert.equal(calls.inserted.length, 1, "guard must block a second CLI run");
-  assert.equal(calls.payments.length, 1, "guard must block a second payment");
+  assert.equal(queue.status, "completed");
+  assert.equal(queue.items[0].status, "ordered");
+  assert.equal(queue.payments.length, 1);
+
+  // Multiple orders in one session are allowed by default now.
+  const second = await runBot([
+    "Item 1",
+    "--qty",
+    "1",
+    "--yes",
+    "--session",
+    "2",
+  ]);
+  assert.equal(second.exitCode, 0, second.output);
+  assert.equal(calls.inserted.length, 2, second.output);
+  assert.equal(calls.payments.length, 2, second.output);
+  assert.equal(calls.inserted[1].items[0].quantity, 1);
+  const state2 = JSON.parse(readFileSync(join(ordersDir, "state.json"), "utf8"));
+  assert.equal(state2.lastOrder.orderNumber, "ORDCLI2");
+
+  // The optional cooldown guard still blocks, and --force bypasses it.
+  const cooldown = await runBot([
+    "Item 1",
+    "--qty",
+    "1",
+    "--yes",
+    "--session",
+    "2",
+    "--cooldown",
+    "60",
+  ]);
+  assert.equal(cooldown.exitCode, 1, cooldown.output);
+  assert.match(cooldown.output, /Refusing to order/);
+  assert.equal(calls.inserted.length, 2, "cooldown must block the order");
 
   console.log("cli tests passed");
 } finally {
