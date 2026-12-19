@@ -18,9 +18,22 @@ import {
   statSync,
 } from "node:fs";
 
-const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
-if (nodeMajor < 20 || (nodeMajor === 20 && nodeMinor < 12)) {
-  console.error(`Node.js 20.12+ is required (you have ${process.versions.node}).`);
+export const MIN_NODE_VERSION = "26.15.1";
+
+function nodeVersionAtLeast(actual, minimum) {
+  const a = String(actual).split(".").map(Number);
+  const b = String(minimum).split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    if ((a[i] ?? 0) > (b[i] ?? 0)) return true;
+    if ((a[i] ?? 0) < (b[i] ?? 0)) return false;
+  }
+  return true;
+}
+
+if (!nodeVersionAtLeast(process.versions.node, MIN_NODE_VERSION)) {
+  console.error(
+    `Node.js ${MIN_NODE_VERSION}+ is required (you have ${process.versions.node}).`
+  );
   process.exit(1);
 }
 
@@ -33,11 +46,15 @@ function dirUrlFromEnv(envKey, fallbackUrl) {
   return pathToFileURL(abs.endsWith(sep) ? abs : `${abs}${sep}`);
 }
 
-// FOODPARK_ORDERS_DIR is an optional environment-only override used by tests.
+// FOODPARK_ORDERS_DIR and FOODPARK_STATE_DIR are optional environment-only
+// overrides used by tests.
 export const ORDERS_DIR = dirUrlFromEnv(
   "FOODPARK_ORDERS_DIR",
   new URL("./orders/", import.meta.url)
 );
+export const STATE_DIR = process.env.FOODPARK_STATE_DIR
+  ? resolvePath(process.env.FOODPARK_STATE_DIR)
+  : fileURLToPath(new URL("./state/", import.meta.url));
 export const STATE_PATH = new URL("state.json", ORDERS_DIR);
 export const LOCK_PATH = new URL(".lock", ORDERS_DIR);
 
@@ -121,7 +138,7 @@ export function sleep(ms) {
 // Persistent paid-order guard and single-instance lock
 // ---------------------------------------------------------------------------
 
-const STATE_VERSION = 1;
+const STATE_VERSION = 2;
 
 export function formatPaidAt(value) {
   const date = new Date(value);
@@ -133,39 +150,71 @@ export function formatPaidAt(value) {
   });
 }
 
+function validateStateObject(value, label) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} is not an object`);
+  }
+  return value;
+}
+
 export function readOrderState() {
   try {
     const text = readFileSync(STATE_PATH, "utf8");
     if (!text.trim()) return null;
     const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object") {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("state file is not an object");
     }
-    return parsed;
+    return {
+      version: Number(parsed.version) || 1,
+      lastOrder: validateStateObject(parsed.lastOrder, "lastOrder"),
+      unresolvedOrder: validateStateObject(parsed.unresolvedOrder, "unresolvedOrder"),
+    };
   } catch (err) {
     if (err.code === "ENOENT") return null;
     throw new FatalError(
       `Could not read ${fileURLToPath(STATE_PATH)}: ${err.message}. ` +
-        `Inspect or delete that file, or pass --force.`
+        `Inspect or delete that file before ordering again.`
     );
   }
 }
 
-export function writeOrderState(lastOrder) {
+export function writeOrderState(lastOrder, unresolvedOrder = null) {
   try {
-    mkdirSync(ORDERS_DIR, { recursive: true });
+    mkdirSync(ORDERS_DIR, { recursive: true, mode: 0o700 });
     const tmp = new URL(`state.json.tmp-${process.pid}`, ORDERS_DIR);
     writeFileSync(
       tmp,
-      `${JSON.stringify({ version: STATE_VERSION, lastOrder }, null, 2)}\n`
+      `${JSON.stringify(
+        {
+          version: STATE_VERSION,
+          lastOrder: lastOrder ?? null,
+          unresolvedOrder: unresolvedOrder ?? null,
+        },
+        null,
+        2
+      )}\n`,
+      { mode: 0o600 }
     );
     renameSync(tmp, STATE_PATH);
     return true;
   } catch (err) {
-    console.warn(`\nWARNING: could not save the paid-order guard state: ${err.message}`);
-    console.warn("The bot will still stop; do not re-run it without checking History.");
+    console.warn(`\nWARNING: could not save the order guard state: ${err.message}`);
+    console.warn("Do not start another order until History has been checked.");
     return false;
   }
+}
+
+export function writeUnresolvedOrder(unresolvedOrder) {
+  const current = readOrderState();
+  return writeOrderState(current?.lastOrder ?? null, unresolvedOrder);
+}
+
+export function clearUnresolvedOrder() {
+  const current = readOrderState();
+  if (!current?.unresolvedOrder) return true;
+  return writeOrderState(current.lastOrder ?? null, null);
 }
 
 export function guardDetails(last) {
@@ -176,8 +225,18 @@ export function guardDetails(last) {
   );
 }
 
-// allowedJobId lets a multi-round Telegram job place more than one payment
-// while still blocking a new job (or manual run) in the same session.
+export function unresolvedDetails(unresolved) {
+  return (
+    `order ${unresolved.orderNumber ?? "unknown"} ` +
+    `(${unresolved.item ?? "?"} x${unresolved.qty ?? "?"}, ` +
+    `${money(Number(unresolved.total) || 0)}) ` +
+    `started ${formatPaidAt(unresolved.startedAt)}`
+  );
+}
+
+// A paid order only blocks another payment when the optional cooldown is
+// configured. Multiple orders in one session are expected. The unresolved
+// guard is separate and cannot be bypassed with --force.
 export function evaluateGuard(lastOrder, ctx, loginId, cooldownMinutes, allowedJobId) {
   if (!lastOrder) return null;
   if (lastOrder.loginId && loginId && lastOrder.loginId !== loginId) return null;
@@ -190,17 +249,16 @@ export function evaluateGuard(lastOrder, ctx, loginId, cooldownMinutes, allowedJ
   const withinCooldown =
     cooldownMinutes > 0 && Number.isFinite(paidAt) && ageMinutes < cooldownMinutes;
 
-  if (!sameSession && !withinCooldown) return null;
+  if (!withinCooldown) return null;
 
   return {
     lastOrder,
     sameSession,
     withinCooldown,
     ageMinutes,
-    reason: sameSession
-      ? `this ${SESSION_NAMES[ctx.session]} session already has a paid order`
-      : `the last paid order was ${Math.max(0, Math.round(ageMinutes))} min ago ` +
-        `(cooldown ${cooldownMinutes} min)`,
+    reason:
+      `the last paid order was ${Math.max(0, Math.round(ageMinutes))} min ago ` +
+      `(cooldown ${cooldownMinutes} min)`,
   };
 }
 
@@ -211,6 +269,28 @@ export function checkOrderGuard(lastOrder, ctx, loginId, cooldownMinutes) {
     `Refusing to order: ${guard.reason}. Details: ${guardDetails(guard.lastOrder)}. ` +
       `Pass --force to override.`
   );
+}
+
+export function checkUnresolvedOrder(state) {
+  if (!state?.unresolvedOrder) return;
+  throw new FatalError(
+    `Refusing to order: ${unresolvedDetails(state.unresolvedOrder)} is unresolved. ` +
+      `Check ${SITE_URL}/history, then run: node bot.js --clear-unresolved. ` +
+      `--force does not bypass this guard.`
+  );
+}
+
+export function checkOrderBlockers(
+  state,
+  ctx,
+  loginId,
+  cooldownMinutes,
+  { allowedJobId, force = false } = {}
+) {
+  checkUnresolvedOrder(state);
+  if (!force) {
+    checkOrderGuard(state?.lastOrder, ctx, loginId, cooldownMinutes);
+  }
 }
 
 export function isProcessAlive(pid) {
@@ -379,6 +459,8 @@ export function istParts() {
     year: "numeric",
     weekday: "long",
     hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
     hourCycle: "h23",
   }).formatToParts(new Date());
 
@@ -391,6 +473,8 @@ export function istParts() {
     year: get("year"),
     weekday: get("weekday").toUpperCase(),
     hour: Number(get("hour")),
+    minute: Number(get("minute")),
+    second: Number(get("second")),
   };
 }
 
@@ -718,10 +802,13 @@ export async function getBalance(regNo) {
   try {
     const data = await api(`/api/getstudWBalinfo?rno=${encodeURIComponent(regNo)}`);
     if (Array.isArray(data) && data[0] && data[0].bal !== undefined) {
-      return Number(data[0].bal);
+      const raw = data[0].bal;
+      if (raw === null || raw === "") return null;
+      const balance = Number(raw);
+      return Number.isFinite(balance) ? balance : null;
     }
   } catch {
-    /* balance is optional */
+    /* balance is optional for read-only status, but ordering fails closed */
   }
   return null;
 }
