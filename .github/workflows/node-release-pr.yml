@@ -1,0 +1,105 @@
+name: Node.js release PR
+
+on:
+  schedule:
+    # Check every 5 minutes for a new stable Node.js release.
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: node-release-pr
+  cancel-in-progress: false
+
+jobs:
+  update-node:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the base branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          fetch-depth: 0
+
+      - name: Set up current Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Check for a newer Node.js release
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node scripts/node-release.mjs \
+            --apply \
+            --body-file "$RUNNER_TEMP/node-release-pr.md" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Set up the new Node.js release
+        if: steps.check.outputs.update == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ steps.check.outputs.version }}
+
+      - name: Test with the new Node.js release
+        if: steps.check.outputs.update == 'true'
+        run: npm test
+
+      - name: Open pull request from an automation branch
+        if: steps.check.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          VERSION: ${{ steps.check.outputs.version }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+          TITLE: ${{ steps.check.outputs.title }}
+          BODY_FILE: ${{ runner.temp }}/node-release-pr.md
+        run: |
+          set -euo pipefail
+
+          if [ -z "$VERSION" ] || [ -z "$BRANCH" ] || [ -z "$TITLE" ]; then
+            echo "Missing update metadata from the release check." >&2
+            exit 1
+          fi
+          if [ "$BRANCH" = "$BASE_BRANCH" ] || [ "$BRANCH" = "main" ]; then
+            echo "Refusing to push to the base branch $BRANCH." >&2
+            exit 1
+          fi
+
+          EXISTING_PR="$(gh pr list \
+            --head "$BRANCH" \
+            --base "$BASE_BRANCH" \
+            --state open \
+            --json number \
+            --jq '.[0].number')"
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Pull request #$EXISTING_PR is already open for $BRANCH."
+            exit 0
+          fi
+
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+            BRANCH="${BRANCH}-${GITHUB_RUN_ID}"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add .nvmrc package.json foodpark.js bot.js README.md .env.example
+
+          if git diff --cached --quiet; then
+            echo "No file changes to commit."
+            exit 0
+          fi
+
+          git commit -m "$TITLE"
+          # Push only the automation branch; never push to main/base branch.
+          git push --set-upstream origin "$BRANCH"
+          gh pr create \
+            --base "$BASE_BRANCH" \
+            --head "$BRANCH" \
+            --title "$TITLE" \
+            --body-file "$BODY_FILE"

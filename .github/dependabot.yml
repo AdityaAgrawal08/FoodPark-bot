@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Dependabot cannot update the Node.js runtime/engines requirement itself;
+  # .github/workflows/node-release-pr.yml handles Node.js release PRs.
+  # Keep the workflow actions used by that automation up to date.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
